@@ -1,0 +1,395 @@
+//! GBK and GB18030 transcoding kernels backed by `.rodata` tables.
+
+/// Number of trail bytes per lead byte in the two-byte GBK/GB18030 space.
+const GB_TRAIL_COUNT: I64 = 190
+
+/// Maps a trail byte (`0x40..0x7E`, `0x80..0xFE`) to `0..189`, or `-1`.
+@NoGC
+fun GbTrailIndex(trail: I64) -> I64 {
+	if trail >= 0x40 && trail <= 0x7E { return trail - 0x40 }
+	if trail >= 0x80 && trail <= 0xFE { return trail - 0x41 }
+	-1
+}
+
+/// Computes the flat two-byte table position for a valid lead/trail pair.
+@NoGC
+fun GbPosition(lead: I64, trail: I64) -> I64 {
+	(lead - 0x81) * GB_TRAIL_COUNT + GbTrailIndex(trail)
+}
+
+/// Returns `true` if the flat position is a defined GBK (not GB18030-only) mapping.
+@NoGC
+fun GbkValidAt(pos: I64) -> Bool {
+	if pos < 0 || pos >= 23940 { return false }
+	let w = GBK_VALID_BITS[pos >> 5] as U64
+	let bit = w >> (pos & 31) as U64 & 1 as U64
+	bit != 0 as U64
+}
+
+/// Looks up a Unicode BMP scalar in the sorted two-byte encode table.
+/// Returns `(lead << 8) | trail`, or `-1` when unmapped.
+@NoGC
+fun GbLookup2(cp: I64) -> I64 {
+	var lo: I64 = 0
+	var hi: I64 = GB_ENCODE.Len() - 1
+	for lo <= hi {
+		let mid = (lo + hi) / 2
+		let v = GB_ENCODE[mid] as U64
+		let mcp = (v >> 16 as U64) as I64
+		if mcp == cp { return (v & 0xFFFF as U64) as I64 }
+		if mcp < cp {
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	-1
+}
+
+/// Maps a non-two-byte Unicode scalar to its GB18030 four-byte pointer, or `-1`.
+@NoGC
+fun GbEncode4Ptr(cp: I64) -> I64 {
+	var lo: I64 = 0
+	var hi: I64 = GBX_RANGE_START_CP.Len() - 1
+	var found: I64 = -1
+	for lo <= hi {
+		let mid = (lo + hi) / 2
+		let s = GBX_RANGE_START_CP[mid] as I64
+		if s <= cp {
+			found = mid
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	if found < 0 { return -1 }
+	let startCp = GBX_RANGE_START_CP[found] as I64
+	let endCp = GBX_RANGE_END_CP[found] as I64
+	if cp < startCp || cp > endCp { return -1 }
+	GBX_RANGE_START_PTR[found] as I64 + (cp - startCp)
+}
+
+/// Maps a GB18030 four-byte pointer back to a Unicode scalar, or `-1` if out of range.
+@NoGC
+fun GbDecode4Ptr(ptr: I64) -> I64 {
+	if ptr < 0 { return -1 }
+	var lo: I64 = 0
+	var hi: I64 = GBX_RANGE_START_PTR.Len() - 1
+	var found: I64 = -1
+	for lo <= hi {
+		let mid = (lo + hi) / 2
+		let s = GBX_RANGE_START_PTR[mid] as I64
+		if s <= ptr {
+			found = mid
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	if found < 0 { return -1 }
+	let startCp = GBX_RANGE_START_CP[found] as I64
+	let endCp = GBX_RANGE_END_CP[found] as I64
+	let startPtr = GBX_RANGE_START_PTR[found] as I64
+	let span = endCp - startCp
+	let off = ptr - startPtr
+	if off < 0 || off > span { return -1 }
+	startCp + off
+}
+
+/// Decodes GBK bytes into UTF-8, appending to `dst`.
+fun DecodeGbk(data: Slice[U8], mode: ErrorMode, dst: List[U8], maxOut: I64) -> I64 ! EncodingError {
+	DecodeGbImpl(data, true, mode, dst, maxOut)
+}
+
+/// Decodes GB18030 bytes into UTF-8, appending to `dst`.
+fun DecodeGb18030(data: Slice[U8], mode: ErrorMode, dst: List[U8], maxOut: I64) -> I64 ! EncodingError {
+	DecodeGbImpl(data, false, mode, dst, maxOut)
+}
+
+/// Encodes UTF-8 text as GBK bytes, appending to `dst`.
+fun EncodeGbk(text: String, mode: ErrorMode, dst: List[U8], maxOut: I64) -> I64 ! EncodingError {
+	EncodeGbImpl(text, true, mode, dst, maxOut)
+}
+
+/// Encodes UTF-8 text as GB18030 bytes, appending to `dst`.
+fun EncodeGb18030(text: String, mode: ErrorMode, dst: List[U8], maxOut: I64) -> I64 ! EncodingError {
+	EncodeGbImpl(text, false, mode, dst, maxOut)
+}
+
+fun DecodeGbImpl(data: Slice[U8], isGbk: Bool, mode: ErrorMode, dst: List[U8], maxOut: I64) -> I64 ! EncodingError {
+	let n = data.Len()
+	var i: I64 = 0
+	var written: I64 = 0
+	for i < n {
+		let b = data[i] as I64
+		if b < 0x80 {
+			if written + 1 > maxOut {
+				return .Err(EncodingError.LimitExceeded("gb decode output limit exceeded"))
+			}
+			dst.Push(b as U8)
+			written += 1
+			i += 1
+			continue
+		}
+		if b < 0x81 || b > 0xFE {
+			match mode {
+				.Strict => {
+					return .Err(EncodingError.InvalidSequence("gb: invalid lead byte 0x" + b.ToString()))
+				}
+				.Replace => {
+					if written + 3 > maxOut {
+						return .Err(EncodingError.LimitExceeded("gb decode output limit exceeded"))
+					}
+					AppendFffd(dst)
+					written += 3
+					i += 1
+				}
+			}
+			continue
+		}
+		if i + 1 >= n {
+			match mode {
+				.Strict => {
+					return .Err(EncodingError.TruncatedSequence("gb: truncated multi-byte sequence"))
+				}
+				.Replace => {
+					if written + 3 > maxOut {
+						return .Err(EncodingError.LimitExceeded("gb decode output limit exceeded"))
+					}
+					AppendFffd(dst)
+					written += 3
+					i = n
+				}
+			}
+			continue
+		}
+		let b2 = data[i + 1] as I64
+		if !isGbk && b2 >= 0x30 && b2 <= 0x39 {
+			// Four-byte GB18030 sequence: lead digit lead digit.
+			if i + 2 >= n {
+				match mode {
+					.Strict => {
+						return .Err(EncodingError.TruncatedSequence("gb18030: truncated four-byte sequence"))
+					}
+					.Replace => {
+						if written + 3 > maxOut {
+							return .Err(EncodingError.LimitExceeded("gb18030 decode output limit exceeded"))
+						}
+						AppendFffd(dst)
+						written += 3
+						i = n
+					}
+				}
+				continue
+			}
+			let b3 = data[i + 2] as I64
+			if b3 < 0x81 || b3 > 0xFE {
+				match mode {
+					.Strict => {
+						return .Err(EncodingError.InvalidSequence("gb18030: invalid third byte 0x" + b3.ToString()))
+					}
+					.Replace => {
+						if written + 3 > maxOut {
+							return .Err(EncodingError.LimitExceeded("gb18030 decode output limit exceeded"))
+						}
+						AppendFffd(dst)
+						written += 3
+						i += 1
+					}
+				}
+				continue
+			}
+			if i + 3 >= n {
+				match mode {
+					.Strict => {
+						return .Err(EncodingError.TruncatedSequence("gb18030: truncated four-byte sequence"))
+					}
+					.Replace => {
+						if written + 3 > maxOut {
+							return .Err(EncodingError.LimitExceeded("gb18030 decode output limit exceeded"))
+						}
+						AppendFffd(dst)
+						written += 3
+						i = n
+					}
+				}
+				continue
+			}
+			let b4 = data[i + 3] as I64
+			if b4 < 0x30 || b4 > 0x39 {
+				match mode {
+					.Strict => {
+						return .Err(EncodingError.InvalidSequence("gb18030: invalid fourth byte 0x" + b4.ToString()))
+					}
+					.Replace => {
+						if written + 3 > maxOut {
+							return .Err(EncodingError.LimitExceeded("gb18030 decode output limit exceeded"))
+						}
+						AppendFffd(dst)
+						written += 3
+						i += 1
+					}
+				}
+				continue
+			}
+			let ptr = ((b - 0x81) * 10 + (b2 - 0x30)) * 1260 + (b3 - 0x81) * 10 + (b4 - 0x30)
+			let cp = GbDecode4Ptr(ptr)
+			if cp < 0 {
+				match mode {
+					.Strict => {
+						return .Err(EncodingError.InvalidSequence("gb18030: four-byte pointer maps beyond U+10FFFF"))
+					}
+					.Replace => {
+						if written + 3 > maxOut {
+							return .Err(EncodingError.LimitExceeded("gb18030 decode output limit exceeded"))
+						}
+						AppendFffd(dst)
+						written += 3
+						i += 4
+					}
+				}
+				continue
+			}
+			let need = Utf8Len(cp)
+			if written + need > maxOut {
+				return .Err(EncodingError.LimitExceeded("gb18030 decode output limit exceeded"))
+			}
+			AppendUtf8(dst, cp)
+			written += need
+			i += 4
+			continue
+		}
+		let ti = GbTrailIndex(b2)
+		if ti < 0 {
+			match mode {
+				.Strict => {
+					return .Err(EncodingError.InvalidSequence("gb: invalid trail byte 0x" + b2.ToString()))
+				}
+				.Replace => {
+					if written + 3 > maxOut {
+						return .Err(EncodingError.LimitExceeded("gb decode output limit exceeded"))
+					}
+					AppendFffd(dst)
+					written += 3
+					i += 1
+				}
+			}
+			continue
+		}
+		let pos = GbPosition(b, b2)
+		if isGbk && !GbkValidAt(pos) {
+			match mode {
+				.Strict => {
+					return .Err(EncodingError.InvalidSequence("gbk: unmapped two-byte sequence 0x" + b.ToString()))
+				}
+				.Replace => {
+					if written + 3 > maxOut {
+						return .Err(EncodingError.LimitExceeded("gbk decode output limit exceeded"))
+					}
+					AppendFffd(dst)
+					written += 3
+					i += 2
+				}
+			}
+			continue
+		}
+		let cp = GB_DECODE[pos] as I64
+		let need = Utf8Len(cp)
+		if written + need > maxOut {
+			return .Err(EncodingError.LimitExceeded("gb decode output limit exceeded"))
+		}
+		AppendUtf8(dst, cp)
+		written += need
+		i += 2
+	}
+	.Ok(written)
+}
+
+fun EncodeGbImpl(text: String, isGbk: Bool, mode: ErrorMode, dst: List[U8], maxOut: I64) -> I64 ! EncodingError {
+	let data = text.Bytes()
+	let n = data.Len()
+	var i: I64 = 0
+	var written: I64 = 0
+	for i < n {
+		let step = DecodeUtf8At(data, i, n)
+		let err = StepErr(step)
+		var cp: I64 = 0
+		if err != UTF8_OK {
+			match mode {
+				.Strict => {
+					if err == UTF8_TRUNCATED {
+						return .Err(EncodingError.TruncatedSequence("utf8 input: truncated sequence"))
+					}
+					return .Err(EncodingError.InvalidSequence("utf8 input: invalid sequence"))
+				}
+				.Replace => {
+					cp = 0xFFFD
+					i += 1
+				}
+			}
+		} else {
+			cp = StepCp(step)
+			i += StepLen(step)
+		}
+		if cp < 0x80 {
+			if written + 1 > maxOut {
+				return .Err(EncodingError.LimitExceeded("gb encode output limit exceeded"))
+			}
+			dst.Push(cp as U8)
+			written += 1
+			continue
+		}
+		let packed = GbLookup2(cp)
+		if packed >= 0 {
+			let lead = packed >> 8 & 0xFF
+			let trail = packed & 0xFF
+			var allowed = true
+			if isGbk && !GbkValidAt(GbPosition(lead, trail)) {
+				allowed = false
+			}
+			if allowed {
+				if written + 2 > maxOut {
+					return .Err(EncodingError.LimitExceeded("gb encode output limit exceeded"))
+				}
+				dst.Push(lead as U8)
+				dst.Push(trail as U8)
+				written += 2
+				continue
+			}
+		} else if !isGbk {
+			let ptr = GbEncode4Ptr(cp)
+			if ptr >= 0 {
+				if written + 4 > maxOut {
+					return .Err(EncodingError.LimitExceeded("gb18030 encode output limit exceeded"))
+				}
+				var p = ptr
+				let d4 = p % 10 + 0x30
+				p = p / 10
+				let l3 = p % 126 + 0x81
+				p = p / 126
+				let d2 = p % 10 + 0x30
+				p = p / 10
+				let l1 = p + 0x81
+				dst.Push(l1 as U8)
+				dst.Push(d2 as U8)
+				dst.Push(l3 as U8)
+				dst.Push(d4 as U8)
+				written += 4
+				continue
+			}
+		}
+		match mode {
+			.Strict => {
+				return .Err(EncodingError.UnmappableChar("gb: U+" + cp.ToString() + " is unmappable"))
+			}
+			.Replace => {
+				if written + 1 > maxOut {
+					return .Err(EncodingError.LimitExceeded("gb encode output limit exceeded"))
+				}
+				dst.Push(0x3F as U8)
+				written += 1
+			}
+		}
+	}
+	.Ok(written)
+}

@@ -1,0 +1,278 @@
+//! Unicode NFC / NFD normalization with algorithmic Hangul and static canonical tables.
+
+/// Returns the canonical combining class of `cp` (`0` for starters/unlisted code points).
+@NoGC
+fun CccOf(cp: I64) -> I64 {
+	var lo: I64 = 0
+	var hi: I64 = CCC_PACK.Len() - 1
+	for lo <= hi {
+		let mid = (lo + hi) / 2
+		let v = CCC_PACK[mid] as U64
+		let mcp = (v >> 8 as U64) as I64
+		if mcp == cp { return (v & 0xFF as U64) as I64 }
+		if mcp < cp {
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	0
+}
+
+/// Finds the index of `cp` in the sorted full canonical decomposition table, or `-1`.
+@NoGC
+fun DecompIndex(cp: I64) -> I64 {
+	var lo: I64 = 0
+	var hi: I64 = NFD_KEYS.Len() - 1
+	for lo <= hi {
+		let mid = (lo + hi) / 2
+		let mcp = NFD_KEYS[mid] as I64
+		if mcp == cp { return mid }
+		if mcp < cp {
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	-1
+}
+
+/// Computes the canonical composition of `a` followed by `b`, or `-1` if none.
+@NoGC
+fun ComposePair(a: I64, b: I64) -> I64 {
+	if a >= 0x1100 && a <= 0x1112 && b >= 0x1161 && b <= 0x1175 {
+		let l = a - 0x1100
+		let v = b - 0x1161
+		return 0xAC00 + (l * 21 + v) * 28
+	}
+	if a >= 0xAC00 && a <= 0xD7A3 && (a - 0xAC00) % 28 == 0 && b >= 0x11A8 && b <= 0x11C2 {
+		return a + (b - 0x11A7)
+	}
+	let au = a as U64
+	let bu = b as U64
+	let target = au << 21 as U64 | bu
+	var lo: I64 = 0
+	var hi: I64 = COMP_PACK.Len() - 1
+	for lo <= hi {
+		let mid = (lo + hi) / 2
+		let v = COMP_PACK[mid]
+		let key = v >> 21 as U64
+		if key == target { return (v & 0x1FFFFF as U64) as I64 }
+		if key < target {
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	-1
+}
+
+/// Stable canonical ordering of the combining run `buf[from..to)`.
+fun SortCombiningRun(buf: List[U32], from: I64, to: I64) {
+	let len = to - from
+	if len <= 1 { return }
+	if len <= 24 {
+		var i = from + 1
+		for i < to {
+			let v = buf[i]
+			let c = CccOf(v as I64)
+			var j = i
+			for j > from {
+				let pv = buf[j - 1]
+				let pc = CccOf(pv as I64)
+				if pc <= c { break }
+				buf.Set(j, pv)
+				j -= 1
+			}
+			buf.Set(j, v)
+			i += 1
+		}
+		return
+	}
+	let counts = List[I64].New()
+	var c: I64 = 0
+	for c < 256 {
+		counts.Push(0)
+		c += 1
+	}
+	var i = from
+	for i < to {
+		let cc = CccOf(buf[i] as I64)
+		counts.Set(cc, counts[cc] + 1)
+		i += 1
+	}
+	var sum: I64 = 0
+	c = 0
+	for c < 256 {
+		let n = counts[c]
+		counts.Set(c, sum + n)
+		sum += n
+		c += 1
+	}
+	let tmp = List[U32].WithCapacity(len)
+	var k: I64 = 0
+	for k < len {
+		tmp.Push(0 as U32)
+		k += 1
+	}
+	i = to - 1
+	for i >= from {
+		let v = buf[i]
+		let cc = CccOf(v as I64)
+		let pos = counts[cc] - 1
+		counts.Set(cc, pos)
+		tmp.Set(pos, v)
+		i -= 1
+	}
+	k = 0
+	for k < len {
+		buf.Set(from + k, tmp[k])
+		k += 1
+	}
+}
+
+/// Canonically reorders every maximal non-zero CCC run in `buf`.
+fun CanonicalOrder(buf: List[U32]) {
+	let len = buf.Len()
+	var runStart: I64 = 0
+	var i: I64 = 0
+	for i < len {
+		if CccOf(buf[i] as I64) == 0 {
+			SortCombiningRun(buf, runStart, i)
+			runStart = i + 1
+		}
+		i += 1
+	}
+	SortCombiningRun(buf, runStart, len)
+}
+
+/// Decomposes UTF-8 `text` into canonically ordered code points.
+fun DecomposeToNfd(data: Slice[U8], maxOut: I64, buf: List[U32]) -> Unit ! EncodingError {
+	let n = data.Len()
+	var i: I64 = 0
+	for i < n {
+		let step = DecodeUtf8At(data, i, n)
+		let err = StepErr(step)
+		if err != UTF8_OK {
+			if err == UTF8_TRUNCATED {
+				return .Err(EncodingError.TruncatedSequence("utf8 input: truncated sequence"))
+			}
+			return .Err(EncodingError.InvalidSequence("utf8 input: invalid sequence"))
+		}
+		let cp = StepCp(step)
+		i += StepLen(step)
+		if cp >= 0xAC00 && cp <= 0xD7A3 {
+			let s = cp - 0xAC00
+			let l = 0x1100 + s / 588
+			let v = 0x1161 + s % 588 / 28
+			let t = s % 28
+			buf.Push(l as U32)
+			buf.Push(v as U32)
+			if t > 0 {
+				buf.Push((0x11A7 + t) as U32)
+			}
+		} else {
+			let idx = DecompIndex(cp)
+			if idx >= 0 {
+				let meta = NFD_META[idx] as I64
+				let count = meta & 7
+				let offset = meta >> 3
+				var j: I64 = 0
+				for j < count {
+					buf.Push(NFD_VALS[offset + j])
+					j += 1
+				}
+			} else {
+				buf.Push(cp as U32)
+			}
+		}
+		if buf.Len() > maxOut {
+			return .Err(EncodingError.LimitExceeded("normalization output limit exceeded"))
+		}
+	}
+	.Ok(.())
+}
+
+/// Composes a canonically ordered NFD code point list into NFC.
+fun ComposeNfd(nfd: List[U32], maxOut: I64) -> List[U32] ! EncodingError {
+	let out = List[U32].WithCapacity(nfd.Len())
+	var starterIdx: I64 = -1
+	var lastCcc: I64 = 0
+	var i: I64 = 0
+	let len = nfd.Len()
+	for i < len {
+		let ch = nfd[i] as I64
+		let ccc = CccOf(ch)
+		var composed: I64 = -1
+		if starterIdx >= 0 && (out.Len() == starterIdx + 1 || lastCcc < ccc) {
+			composed = ComposePair(out[starterIdx] as I64, ch)
+		}
+		if composed >= 0 {
+			out.Set(starterIdx, composed as U32)
+		} else {
+			out.Push(ch as U32)
+			if ccc == 0 {
+				starterIdx = out.Len() - 1
+				lastCcc = 0
+			} else {
+				lastCcc = ccc
+			}
+		}
+		if out.Len() > maxOut {
+			return .Err(EncodingError.LimitExceeded("normalization output limit exceeded"))
+		}
+		i += 1
+	}
+	.Ok(out)
+}
+
+fun NormalizeImpl(text: String, compose: Bool, limits: EncodingLimits) -> String ! EncodingError {
+	if text.Len() > limits.maxInputBytes {
+		return .Err(EncodingError.LimitExceeded("normalization input limit exceeded"))
+	}
+	let data = text.Bytes()
+	let buf = List[U32].New()
+	match DecomposeToNfd(data, limits.maxOutputBytes, buf) {
+		.Ok(_) => {}
+		.Err(e) => {
+			return .Err(e)
+		}
+	}
+	CanonicalOrder(buf)
+	var finalCps = buf
+	if compose {
+		match ComposeNfd(buf, limits.maxOutputBytes) {
+			.Ok(v) => {
+				finalCps = v
+			}
+			.Err(e) => {
+				return .Err(e)
+			}
+		}
+	}
+	let out = List[U8].WithCapacity(text.Len() + 16)
+	var written: I64 = 0
+	var i: I64 = 0
+	let len = finalCps.Len()
+	for i < len {
+		let cp = finalCps[i] as I64
+		let need = Utf8Len(cp)
+		if written + need > limits.maxOutputBytes {
+			return .Err(EncodingError.LimitExceeded("normalization output limit exceeded"))
+		}
+		AppendUtf8(out, cp)
+		written += need
+		i += 1
+	}
+	.Ok(String.FromBytes(out))
+}
+
+/// Normalizes `text` to Unicode Normalization Form D (canonical decomposition).
+pub fun NormalizeNfd(text: String) -> String ! EncodingError {
+	NormalizeImpl(text, false, EncodingLimits.Default())
+}
+
+/// Normalizes `text` to Unicode Normalization Form C (canonical composition).
+pub fun NormalizeNfc(text: String) -> String ! EncodingError {
+	NormalizeImpl(text, true, EncodingLimits.Default())
+}

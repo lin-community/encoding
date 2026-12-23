@@ -1,0 +1,106 @@
+//! UTF-8 scalar validation and emission helpers shared by all codecs.
+
+/// Error tag returned in the low two bits of a packed `Utf8Step`: valid scalar.
+const UTF8_OK: I64 = 0
+/// Error tag: malformed UTF-8 byte sequence.
+const UTF8_INVALID: I64 = 1
+/// Error tag: input ended in the middle of a UTF-8 sequence.
+const UTF8_TRUNCATED: I64 = 2
+
+/// Returns the number of UTF-8 bytes needed to encode Unicode scalar value `cp`.
+@NoGC
+fun Utf8Len(cp: I64) -> I64 {
+	if cp < 0x80 { return 1 }
+	if cp < 0x800 { return 2 }
+	if cp < 0x10000 { return 3 }
+	4
+}
+
+/// Decodes one UTF-8 scalar starting at byte index `i`.
+///
+/// Returns a packed step `(cp << 8) | (len << 2) | err` where `err` is one of
+/// `UTF8_OK`, `UTF8_INVALID`, or `UTF8_TRUNCATED`.
+@NoGC
+fun DecodeUtf8At(data: Slice[U8], i: I64, n: I64) -> I64 {
+	if i >= n { return 0 << 8 | 0 << 2 | UTF8_TRUNCATED }
+	let b0 = data[i] as I64
+	if b0 < 0x80 { return b0 << 8 | 1 << 2 | UTF8_OK }
+	if b0 < 0xC2 || b0 > 0xF4 { return 0 << 8 | 0 << 2 | UTF8_INVALID }
+	if b0 <= 0xDF {
+		if i + 1 >= n { return 0 << 8 | 0 << 2 | UTF8_TRUNCATED }
+		let b1 = data[i + 1] as I64
+		if b1 & 0xC0 != 0x80 { return 0 << 8 | 0 << 2 | UTF8_INVALID }
+		let cp = (b0 & 0x1F) << 6 | b1 & 0x3F
+		return cp << 8 | 2 << 2 | UTF8_OK
+	}
+	if b0 <= 0xEF {
+		if i + 1 >= n { return 0 << 8 | 0 << 2 | UTF8_TRUNCATED }
+		let b1 = data[i + 1] as I64
+		if b1 & 0xC0 != 0x80 { return 0 << 8 | 0 << 2 | UTF8_INVALID }
+		if b0 == 0xE0 && b1 < 0xA0 { return 0 << 8 | 0 << 2 | UTF8_INVALID }
+		if b0 == 0xED && b1 > 0x9F { return 0 << 8 | 0 << 2 | UTF8_INVALID }
+		if i + 2 >= n { return 0 << 8 | 0 << 2 | UTF8_TRUNCATED }
+		let b2 = data[i + 2] as I64
+		if b2 & 0xC0 != 0x80 { return 0 << 8 | 0 << 2 | UTF8_INVALID }
+		let cp = (b0 & 0x0F) << 12 | (b1 & 0x3F) << 6 | b2 & 0x3F
+		return cp << 8 | 3 << 2 | UTF8_OK
+	}
+	// b0 in 0xF0..0xF4
+	if i + 1 >= n { return 0 << 8 | 0 << 2 | UTF8_TRUNCATED }
+	let b1 = data[i + 1] as I64
+	if b1 & 0xC0 != 0x80 { return 0 << 8 | 0 << 2 | UTF8_INVALID }
+	if b0 == 0xF0 && b1 < 0x90 { return 0 << 8 | 0 << 2 | UTF8_INVALID }
+	if b0 == 0xF4 && b1 > 0x8F { return 0 << 8 | 0 << 2 | UTF8_INVALID }
+	if i + 2 >= n { return 0 << 8 | 0 << 2 | UTF8_TRUNCATED }
+	let b2 = data[i + 2] as I64
+	if b2 & 0xC0 != 0x80 { return 0 << 8 | 0 << 2 | UTF8_INVALID }
+	if i + 3 >= n { return 0 << 8 | 0 << 2 | UTF8_TRUNCATED }
+	let b3 = data[i + 3] as I64
+	if b3 & 0xC0 != 0x80 { return 0 << 8 | 0 << 2 | UTF8_INVALID }
+	let cp = (b0 & 0x07) << 18 | (b1 & 0x3F) << 12 | (b2 & 0x3F) << 6 | b3 & 0x3F
+	cp << 8 | 4 << 2 | UTF8_OK
+}
+
+/// Extracts the Unicode scalar value from a packed step.
+@NoGC
+fun StepCp(step: I64) -> I64 {
+	step >> 8
+}
+
+/// Extracts the consumed byte length from a packed step.
+@NoGC
+fun StepLen(step: I64) -> I64 {
+	step >> 2 & 63
+}
+
+/// Extracts the error tag from a packed step.
+@NoGC
+fun StepErr(step: I64) -> I64 {
+	step & 3
+}
+
+/// Appends the UTF-8 encoding of Unicode scalar `cp` to `out`.
+fun AppendUtf8(out: List[U8], cp: I64) {
+	if cp < 0x80 {
+		out.Push(cp as U8)
+	} else if cp < 0x800 {
+		out.Push((0xC0 | cp >> 6) as U8)
+		out.Push((0x80 | cp & 0x3F) as U8)
+	} else if cp < 0x10000 {
+		out.Push((0xE0 | cp >> 12) as U8)
+		out.Push((0x80 | cp >> 6 & 0x3F) as U8)
+		out.Push((0x80 | cp & 0x3F) as U8)
+	} else {
+		out.Push((0xF0 | cp >> 18) as U8)
+		out.Push((0x80 | cp >> 12 & 0x3F) as U8)
+		out.Push((0x80 | cp >> 6 & 0x3F) as U8)
+		out.Push((0x80 | cp & 0x3F) as U8)
+	}
+}
+
+/// Appends the UTF-8 encoding of `U+FFFD` (replacement character) to `out`.
+fun AppendFffd(out: List[U8]) {
+	out.Push(0xEF as U8)
+	out.Push(0xBF as U8)
+	out.Push(0xBD as U8)
+}

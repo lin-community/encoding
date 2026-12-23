@@ -1,0 +1,195 @@
+//! UTF-16LE / UTF-16BE decoding (with BOM detection and surrogate pairs) and encoding.
+
+/// Detects a UTF-16 byte-order mark at the start of `data`.
+pub fun DetectUtf16Bom(data: Slice[U8]) -> ?Charset {
+	if data.Len() < 2 { return .None }
+	let b0 = data[0]
+	let b1 = data[1]
+	if b0 == 0xFF as U8 && b1 == 0xFE as U8 { return .Some(.Utf16Le) }
+	if b0 == 0xFE as U8 && b1 == 0xFF as U8 { return .Some(.Utf16Be) }
+	.None
+}
+
+/// Reads a UTF-16 code unit at byte offset `i` in the selected endianness.
+@NoGC
+fun ReadUnit(data: Slice[U8], i: I64, bigEndian: Bool) -> I64 {
+	if bigEndian {
+		data[i] as I64 << 8 | data[i + 1] as I64
+	} else {
+		data[i + 1] as I64 << 8 | data[i] as I64
+	}
+}
+
+/// Appends one UTF-16 code unit to `dst`.
+fun PushUnit(dst: List[U8], u: I64, bigEndian: Bool) {
+	if bigEndian {
+		dst.Push((u >> 8 & 0xFF) as U8)
+		dst.Push((u & 0xFF) as U8)
+	} else {
+		dst.Push((u & 0xFF) as U8)
+		dst.Push((u >> 8 & 0xFF) as U8)
+	}
+}
+
+/// Decodes UTF-16 bytes into UTF-8, appending to `dst` (returns bytes appended).
+fun DecodeUtf16(data: Slice[U8], bigEndian: Bool, mode: ErrorMode, dst: List[U8], maxOut: I64) -> I64 ! EncodingError {
+	let n = data.Len()
+	var i: I64 = 0
+	var written: I64 = 0
+	if n >= 2 {
+		if !bigEndian && data[0] == 0xFF as U8 && data[1] == 0xFE as U8 {
+			i = 2
+		}
+		if bigEndian && data[0] == 0xFE as U8 && data[1] == 0xFF as U8 {
+			i = 2
+		}
+	}
+	for i < n {
+		if i + 1 >= n {
+			match mode {
+				.Strict => {
+					return .Err(EncodingError.TruncatedSequence("utf16: odd trailing byte"))
+				}
+				.Replace => {
+					if written + 3 > maxOut {
+						return .Err(EncodingError.LimitExceeded("utf16 decode output limit exceeded"))
+					}
+					AppendFffd(dst)
+					written += 3
+					i += 1
+				}
+			}
+			continue
+		}
+		let u = ReadUnit(data, i, bigEndian)
+		if u >= 0xD800 && u <= 0xDBFF {
+			if i + 2 >= n {
+				match mode {
+					.Strict => {
+						return .Err(EncodingError.InvalidSequence("utf16: lone high surrogate"))
+					}
+					.Replace => {
+						if written + 3 > maxOut {
+							return .Err(EncodingError.LimitExceeded("utf16 decode output limit exceeded"))
+						}
+						AppendFffd(dst)
+						written += 3
+						i += 2
+					}
+				}
+				continue
+			}
+			if i + 3 >= n {
+				match mode {
+					.Strict => {
+						return .Err(EncodingError.TruncatedSequence("utf16: truncated surrogate pair"))
+					}
+					.Replace => {
+						if written + 3 > maxOut {
+							return .Err(EncodingError.LimitExceeded("utf16 decode output limit exceeded"))
+						}
+						AppendFffd(dst)
+						written += 3
+						i += 2
+					}
+				}
+				continue
+			}
+			let lo = ReadUnit(data, i + 2, bigEndian)
+			if lo < 0xDC00 || lo > 0xDFFF {
+				match mode {
+					.Strict => {
+						return .Err(EncodingError.InvalidSequence("utf16: high surrogate followed by non-low surrogate"))
+					}
+					.Replace => {
+						if written + 3 > maxOut {
+							return .Err(EncodingError.LimitExceeded("utf16 decode output limit exceeded"))
+						}
+						AppendFffd(dst)
+						written += 3
+						i += 2
+					}
+				}
+				continue
+			}
+			let cp = 0x10000 + (u - 0xD800 << 10) + (lo - 0xDC00)
+			if written + 4 > maxOut {
+				return .Err(EncodingError.LimitExceeded("utf16 decode output limit exceeded"))
+			}
+			AppendUtf8(dst, cp)
+			written += 4
+			i += 4
+			continue
+		}
+		if u >= 0xDC00 && u <= 0xDFFF {
+			match mode {
+				.Strict => {
+					return .Err(EncodingError.InvalidSequence("utf16: lone low surrogate"))
+				}
+				.Replace => {
+					if written + 3 > maxOut {
+						return .Err(EncodingError.LimitExceeded("utf16 decode output limit exceeded"))
+					}
+					AppendFffd(dst)
+					written += 3
+					i += 2
+				}
+			}
+			continue
+		}
+		let need = Utf8Len(u)
+		if written + need > maxOut {
+			return .Err(EncodingError.LimitExceeded("utf16 decode output limit exceeded"))
+		}
+		AppendUtf8(dst, u)
+		written += need
+		i += 2
+	}
+	.Ok(written)
+}
+
+/// Encodes UTF-8 text into UTF-16 bytes, appending to `dst`.
+fun EncodeUtf16(text: String, bigEndian: Bool, mode: ErrorMode, dst: List[U8], maxOut: I64) -> I64 ! EncodingError {
+	let data = text.Bytes()
+	let n = data.Len()
+	var i: I64 = 0
+	var written: I64 = 0
+	for i < n {
+		let step = DecodeUtf8At(data, i, n)
+		let err = StepErr(step)
+		var cp: I64 = 0
+		if err != UTF8_OK {
+			match mode {
+				.Strict => {
+					if err == UTF8_TRUNCATED {
+						return .Err(EncodingError.TruncatedSequence("utf8 input: truncated sequence"))
+					}
+					return .Err(EncodingError.InvalidSequence("utf8 input: invalid sequence"))
+				}
+				.Replace => {
+					cp = 0xFFFD
+					i += 1
+				}
+			}
+		} else {
+			cp = StepCp(step)
+			i += StepLen(step)
+		}
+		if cp < 0x10000 {
+			if written + 2 > maxOut {
+				return .Err(EncodingError.LimitExceeded("utf16 encode output limit exceeded"))
+			}
+			PushUnit(dst, cp, bigEndian)
+			written += 2
+		} else {
+			if written + 4 > maxOut {
+				return .Err(EncodingError.LimitExceeded("utf16 encode output limit exceeded"))
+			}
+			let v = cp - 0x10000
+			PushUnit(dst, 0xD800 + (v >> 10), bigEndian)
+			PushUnit(dst, 0xDC00 + (v & 0x3FF), bigEndian)
+			written += 4
+		}
+	}
+	.Ok(written)
+}

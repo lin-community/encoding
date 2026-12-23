@@ -1,0 +1,105 @@
+//! Structured errors, character sets, error modes, and limits for `encoding`.
+
+/// Supported character sets for byte <-> UTF-8 transcoding.
+pub enum Charset {
+	Ascii
+	Latin1
+	Windows1252
+	Utf16Le
+	Utf16Be
+	Gbk
+	Gb18030
+}
+
+/// Error handling policy used by decoders and encoders.
+pub enum ErrorMode {
+	/// Reject the first invalid sequence or unmappable character with an error.
+	Strict
+	/// Replace invalid input sequences with `U+FFFD` (decode) or unmappable output with `?` (encode).
+	Replace
+}
+
+/// Classification of encoding/decoding/normalization failures.
+pub enum EncodingErrorKind {
+	/// A byte sequence is malformed for the selected charset.
+	InvalidSequence
+	/// A Unicode scalar value cannot be represented in the target charset.
+	UnmappableChar
+	/// The input ended in the middle of a multi-byte sequence.
+	TruncatedSequence
+	/// A configured input or output byte budget was exceeded before allocation.
+	LimitExceeded
+}
+
+def EncodingErrorKind: ToString {
+	/// Returns the canonical human-readable name of this error kind.
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidSequence => "invalid sequence"
+			.UnmappableChar => "unmappable character"
+			.TruncatedSequence => "truncated sequence"
+			.LimitExceeded => "limit exceeded"
+		}
+	}
+}
+
+/// Structured error carrying a matchable `kind` and a human-readable `message`.
+pub struct EncodingError {
+	pub kind: EncodingErrorKind
+	pub message: String
+}
+
+def EncodingError {
+	/// Creates an error with `kind` and `message`.
+	@NoGC
+	pub fun New(kind: EncodingErrorKind, message: String) -> EncodingError {
+		EncodingError{ kind: kind; message: message }
+	}
+
+	/// Creates an `.InvalidSequence` error.
+	@NoGC
+	pub fun InvalidSequence(message: String) -> EncodingError {
+		EncodingError{ kind: .InvalidSequence; message: message }
+	}
+
+	/// Creates an `.UnmappableChar` error.
+	@NoGC
+	pub fun UnmappableChar(message: String) -> EncodingError {
+		EncodingError{ kind: .UnmappableChar; message: message }
+	}
+
+	/// Creates a `.TruncatedSequence` error.
+	@NoGC
+	pub fun TruncatedSequence(message: String) -> EncodingError {
+		EncodingError{ kind: .TruncatedSequence; message: message }
+	}
+
+	/// Creates a `.LimitExceeded` error.
+	@NoGC
+	pub fun LimitExceeded(message: String) -> EncodingError {
+		EncodingError{ kind: .LimitExceeded; message: message }
+	}
+}
+
+def EncodingError: ToString {
+	/// Formats this error as `message`, or as the kind name when `message` is empty.
+	pub fun ToString(self) -> String {
+		if self.message.Len() == 0 { return self.kind.ToString() }
+		self.message
+	}
+}
+
+/// Resource budgets enforced by encoding and normalization entry points.
+pub struct EncodingLimits {
+	/// Maximum accepted input size in bytes (default 64 MiB).
+	pub maxInputBytes: I64 = 67108864
+	/// Maximum produced/appended output size in bytes (default 128 MiB).
+	pub maxOutputBytes: I64 = 134217728
+}
+
+def EncodingLimits {
+	/// Returns the default byte budgets (64 MiB input / 128 MiB output).
+	pub fun Default() -> EncodingLimits {
+		EncodingLimits{}
+	}
+}

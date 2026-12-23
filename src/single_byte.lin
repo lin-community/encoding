@@ -1,0 +1,272 @@
+//! ASCII, ISO-8859-1 (Latin-1), and Windows-1252 transcoding kernels.
+
+/// Windows-1252 mapping for bytes `0x80..0x9F` (`0` marks an undefined byte).
+const CP1252_HI: Slice[U16] = [0x20AC as U16, 0x0000 as U16, 0x201A as U16, 0x0192 as U16, 0x201E as U16, 0x2026 as U16, 0x2020 as U16, 0x2021 as U16, 0x02C6 as U16, 0x2030 as U16, 0x0160 as U16, 0x2039 as U16, 0x0152 as U16, 0x0000 as U16, 0x017D as U16, 0x0000 as U16, 0x0000 as U16, 0x2018 as U16, 0x2019 as U16, 0x201C as U16, 0x201D as U16, 0x2022 as U16, 0x2013 as U16, 0x2014 as U16, 0x02DC as U16, 0x2122 as U16, 0x0161 as U16, 0x203A as U16, 0x0153 as U16, 0x0000 as U16, 0x017E as U16, 0x0178 as U16]
+
+/// Decodes one Windows-1252 byte to a Unicode scalar, or `-1` if undefined.
+@NoGC
+fun Cp1252DecodeByte(b: I64) -> I64 {
+	if b < 0x80 || b >= 0xA0 { return b }
+	let v = CP1252_HI[b - 0x80] as I64
+	if v == 0 { return -1 }
+	v
+}
+
+/// Encodes one Unicode scalar to a Windows-1252 byte, or `-1` if unmappable.
+@NoGC
+fun Cp1252EncodeCp(cp: I64) -> I64 {
+	if cp < 0x80 { return cp }
+	if cp >= 0xA0 && cp <= 0xFF { return cp }
+	if cp < 0x80 || cp > 0xFFFF { return -1 }
+	var i: I64 = 0
+	for i < 32 {
+		if CP1252_HI[i] as I64 == cp { return 0x80 + i }
+		i += 1
+	}
+	-1
+}
+
+/// Decodes ASCII bytes into UTF-8, appending to `dst` (returns bytes appended).
+fun DecodeAscii(data: Slice[U8], mode: ErrorMode, dst: List[U8], maxOut: I64) -> I64 ! EncodingError {
+	let n = data.Len()
+	var i: I64 = 0
+	var written: I64 = 0
+	for i < n {
+		let b = data[i] as I64
+		if b < 0x80 {
+			if written + 1 > maxOut {
+				return .Err(EncodingError.LimitExceeded("ascii decode output limit exceeded"))
+			}
+			dst.Push(b as U8)
+			written += 1
+		} else {
+			match mode {
+				.Strict => {
+					return .Err(EncodingError.InvalidSequence("ascii: byte 0x" + b.ToString() + " is not 7-bit ASCII"))
+				}
+				.Replace => {
+					if written + 3 > maxOut {
+						return .Err(EncodingError.LimitExceeded("ascii decode output limit exceeded"))
+					}
+					AppendFffd(dst)
+					written += 3
+				}
+			}
+		}
+		i += 1
+	}
+	.Ok(written)
+}
+
+/// Decodes Latin-1 bytes (`0x00..0xFF` -> same code point) into UTF-8, appending to `dst`.
+fun DecodeLatin1(data: Slice[U8], dst: List[U8], maxOut: I64) -> I64 ! EncodingError {
+	let n = data.Len()
+	var i: I64 = 0
+	var written: I64 = 0
+	for i < n {
+		let cp = data[i] as I64
+		if cp < 0x80 {
+			if written + 1 > maxOut {
+				return .Err(EncodingError.LimitExceeded("latin1 decode output limit exceeded"))
+			}
+			dst.Push(cp as U8)
+			written += 1
+		} else {
+			if written + 2 > maxOut {
+				return .Err(EncodingError.LimitExceeded("latin1 decode output limit exceeded"))
+			}
+			dst.Push((0xC0 | cp >> 6) as U8)
+			dst.Push((0x80 | cp & 0x3F) as U8)
+			written += 2
+		}
+		i += 1
+	}
+	.Ok(written)
+}
+
+/// Decodes Windows-1252 bytes into UTF-8, appending to `dst`.
+fun DecodeWindows1252(data: Slice[U8], mode: ErrorMode, dst: List[U8], maxOut: I64) -> I64 ! EncodingError {
+	let n = data.Len()
+	var i: I64 = 0
+	var written: I64 = 0
+	for i < n {
+		let cp = Cp1252DecodeByte(data[i] as I64)
+		if cp < 0 {
+			match mode {
+				.Strict => {
+					return .Err(EncodingError.InvalidSequence("windows-1252: undefined byte 0x" + (data[i] as I64).ToString()))
+				}
+				.Replace => {
+					if written + 3 > maxOut {
+						return .Err(EncodingError.LimitExceeded("windows-1252 decode output limit exceeded"))
+					}
+					AppendFffd(dst)
+					written += 3
+				}
+			}
+		} else {
+			let need = Utf8Len(cp)
+			if written + need > maxOut {
+				return .Err(EncodingError.LimitExceeded("windows-1252 decode output limit exceeded"))
+			}
+			AppendUtf8(dst, cp)
+			written += need
+		}
+		i += 1
+	}
+	.Ok(written)
+}
+
+/// Encodes UTF-8 text as ASCII bytes, appending to `dst`.
+fun EncodeAscii(text: String, mode: ErrorMode, dst: List[U8], maxOut: I64) -> I64 ! EncodingError {
+	let data = text.Bytes()
+	let n = data.Len()
+	var i: I64 = 0
+	var written: I64 = 0
+	for i < n {
+		let step = DecodeUtf8At(data, i, n)
+		let err = StepErr(step)
+		var cp: I64 = 0
+		if err != UTF8_OK {
+			match mode {
+				.Strict => {
+					if err == UTF8_TRUNCATED {
+						return .Err(EncodingError.TruncatedSequence("utf8 input: truncated sequence"))
+					}
+					return .Err(EncodingError.InvalidSequence("utf8 input: invalid sequence"))
+				}
+				.Replace => {
+					cp = 0xFFFD
+					i += 1
+				}
+			}
+		} else {
+			cp = StepCp(step)
+			i += StepLen(step)
+		}
+		if cp < 0x80 {
+			if written + 1 > maxOut {
+				return .Err(EncodingError.LimitExceeded("ascii encode output limit exceeded"))
+			}
+			dst.Push(cp as U8)
+			written += 1
+		} else {
+			match mode {
+				.Strict => {
+					return .Err(EncodingError.UnmappableChar("ascii: U+" + cp.ToString() + " is unmappable"))
+				}
+				.Replace => {
+					if written + 1 > maxOut {
+						return .Err(EncodingError.LimitExceeded("ascii encode output limit exceeded"))
+					}
+					dst.Push(0x3F as U8)
+					written += 1
+				}
+			}
+		}
+	}
+	.Ok(written)
+}
+
+/// Encodes UTF-8 text as Latin-1 bytes, appending to `dst`.
+fun EncodeLatin1(text: String, mode: ErrorMode, dst: List[U8], maxOut: I64) -> I64 ! EncodingError {
+	let data = text.Bytes()
+	let n = data.Len()
+	var i: I64 = 0
+	var written: I64 = 0
+	for i < n {
+		let step = DecodeUtf8At(data, i, n)
+		let err = StepErr(step)
+		var cp: I64 = 0
+		if err != UTF8_OK {
+			match mode {
+				.Strict => {
+					if err == UTF8_TRUNCATED {
+						return .Err(EncodingError.TruncatedSequence("utf8 input: truncated sequence"))
+					}
+					return .Err(EncodingError.InvalidSequence("utf8 input: invalid sequence"))
+				}
+				.Replace => {
+					cp = 0xFFFD
+					i += 1
+				}
+			}
+		} else {
+			cp = StepCp(step)
+			i += StepLen(step)
+		}
+		if cp <= 0xFF {
+			if written + 1 > maxOut {
+				return .Err(EncodingError.LimitExceeded("latin1 encode output limit exceeded"))
+			}
+			dst.Push(cp as U8)
+			written += 1
+		} else {
+			match mode {
+				.Strict => {
+					return .Err(EncodingError.UnmappableChar("latin1: U+" + cp.ToString() + " is unmappable"))
+				}
+				.Replace => {
+					if written + 1 > maxOut {
+						return .Err(EncodingError.LimitExceeded("latin1 encode output limit exceeded"))
+					}
+					dst.Push(0x3F as U8)
+					written += 1
+				}
+			}
+		}
+	}
+	.Ok(written)
+}
+
+/// Encodes UTF-8 text as Windows-1252 bytes, appending to `dst`.
+fun EncodeWindows1252(text: String, mode: ErrorMode, dst: List[U8], maxOut: I64) -> I64 ! EncodingError {
+	let data = text.Bytes()
+	let n = data.Len()
+	var i: I64 = 0
+	var written: I64 = 0
+	for i < n {
+		let step = DecodeUtf8At(data, i, n)
+		let err = StepErr(step)
+		var cp: I64 = 0
+		if err != UTF8_OK {
+			match mode {
+				.Strict => {
+					if err == UTF8_TRUNCATED {
+						return .Err(EncodingError.TruncatedSequence("utf8 input: truncated sequence"))
+					}
+					return .Err(EncodingError.InvalidSequence("utf8 input: invalid sequence"))
+				}
+				.Replace => {
+					cp = 0xFFFD
+					i += 1
+				}
+			}
+		} else {
+			cp = StepCp(step)
+			i += StepLen(step)
+		}
+		let b = Cp1252EncodeCp(cp)
+		if b >= 0 {
+			if written + 1 > maxOut {
+				return .Err(EncodingError.LimitExceeded("windows-1252 encode output limit exceeded"))
+			}
+			dst.Push(b as U8)
+			written += 1
+		} else {
+			match mode {
+				.Strict => {
+					return .Err(EncodingError.UnmappableChar("windows-1252: U+" + cp.ToString() + " is unmappable"))
+				}
+				.Replace => {
+					if written + 1 > maxOut {
+						return .Err(EncodingError.LimitExceeded("windows-1252 encode output limit exceeded"))
+					}
+					dst.Push(0x3F as U8)
+					written += 1
+				}
+			}
+		}
+	}
+	.Ok(written)
+}

@@ -1,0 +1,152 @@
+//! Pure-Lin character set transcoding and Unicode NFC/NFD normalization.
+//!
+//! Supported charsets: ASCII, ISO-8859-1 (Latin-1), Windows-1252, UTF-16LE/BE (with BOM
+//! detection and surrogate pairs), GBK, and GB18030 (including four-byte sequences).
+
+/// Hints output capacity for decoder results without over-allocating past `maxOut`.
+fun DecodeCapHint(charset: Charset, inputLen: I64, maxOut: I64) -> I64 {
+	var mult: I64 = 2
+	match charset {
+		.Ascii => {
+			mult = 1
+		}
+		.Latin1 => {
+			mult = 2
+		}
+		.Windows1252 => {
+			mult = 3
+		}
+		.Utf16Le => {
+			mult = 2
+		}
+		.Utf16Be => {
+			mult = 2
+		}
+		.Gbk => {
+			mult = 2
+		}
+		.Gb18030 => {
+			mult = 2
+		}
+	}
+	if maxOut <= 0 || inputLen < 0 { return 0 }
+	if inputLen > (maxOut - 16) / mult { return maxOut }
+	let want = inputLen * mult + 16
+	if want > maxOut {
+		maxOut
+	} else {
+		want
+	}
+}
+
+/// Hints output capacity for encoder results without over-allocating past `maxOut`.
+fun EncodeCapHint(charset: Charset, inputLen: I64, maxOut: I64) -> I64 {
+	var mult: I64 = 1
+	match charset {
+		.Ascii => {
+			mult = 1
+		}
+		.Latin1 => {
+			mult = 1
+		}
+		.Windows1252 => {
+			mult = 1
+		}
+		.Utf16Le => {
+			mult = 2
+		}
+		.Utf16Be => {
+			mult = 2
+		}
+		.Gbk => {
+			mult = 1
+		}
+		.Gb18030 => {
+			mult = 2
+		}
+	}
+	if maxOut <= 0 || inputLen < 0 { return 0 }
+	if inputLen > (maxOut - 16) / mult { return maxOut }
+	let want = inputLen * mult + 16
+	if want > maxOut {
+		maxOut
+	} else {
+		want
+	}
+}
+
+/// Decodes bytes in `charset` to a UTF-8 `String` using default limits.
+pub fun Decode(charset: Charset, data: Slice[U8], mode: ErrorMode) -> String ! EncodingError {
+	DecodeWithLimits(charset, data, mode, EncodingLimits.Default())
+}
+
+/// Decodes bytes in `charset` to a UTF-8 `String` with explicit limits.
+pub fun DecodeWithLimits(charset: Charset, data: Slice[U8], mode: ErrorMode, limits: EncodingLimits) -> String ! EncodingError {
+	let out = List[U8].WithCapacity(DecodeCapHint(charset, data.Len(), limits.maxOutputBytes))
+	match DecodeIntoWithLimits(charset, data, mode, out, limits) {
+		.Ok(_) => .Ok(String.FromBytes(out))
+		.Err(e) => .Err(e)
+	}
+}
+
+/// Decodes bytes in `charset`, appending UTF-8 bytes to `dst` and returning bytes appended.
+pub fun DecodeInto(charset: Charset, data: Slice[U8], mode: ErrorMode, var dst: List[U8]) -> I64 ! EncodingError {
+	DecodeIntoWithLimits(charset, data, mode, dst, EncodingLimits.Default())
+}
+
+/// Decodes bytes in `charset` into `dst` with explicit limits.
+pub fun DecodeIntoWithLimits(charset: Charset, data: Slice[U8], mode: ErrorMode, dst: List[U8], limits: EncodingLimits) -> I64 ! EncodingError {
+	if limits.maxInputBytes < 0 || limits.maxOutputBytes < 0 {
+		return .Err(EncodingError.LimitExceeded("encoding: negative limit"))
+	}
+	if data.Len() > limits.maxInputBytes {
+		return .Err(EncodingError.LimitExceeded("encoding: input exceeds maxInputBytes"))
+	}
+	match charset {
+		.Ascii => DecodeAscii(data, mode, dst, limits.maxOutputBytes)
+		.Latin1 => DecodeLatin1(data, dst, limits.maxOutputBytes)
+		.Windows1252 => DecodeWindows1252(data, mode, dst, limits.maxOutputBytes)
+		.Utf16Le => DecodeUtf16(data, false, mode, dst, limits.maxOutputBytes)
+		.Utf16Be => DecodeUtf16(data, true, mode, dst, limits.maxOutputBytes)
+		.Gbk => DecodeGbk(data, mode, dst, limits.maxOutputBytes)
+		.Gb18030 => DecodeGb18030(data, mode, dst, limits.maxOutputBytes)
+	}
+}
+
+/// Encodes UTF-8 `text` into `charset` bytes using default limits.
+pub fun Encode(charset: Charset, text: String, mode: ErrorMode) -> List[U8] ! EncodingError {
+	EncodeWithLimits(charset, text, mode, EncodingLimits.Default())
+}
+
+/// Encodes UTF-8 `text` into `charset` bytes with explicit limits.
+pub fun EncodeWithLimits(charset: Charset, text: String, mode: ErrorMode, limits: EncodingLimits) -> List[U8] ! EncodingError {
+	let out = List[U8].WithCapacity(EncodeCapHint(charset, text.Len(), limits.maxOutputBytes))
+	match EncodeIntoWithLimits(charset, text, mode, out, limits) {
+		.Ok(_) => .Ok(out)
+		.Err(e) => .Err(e)
+	}
+}
+
+/// Encodes UTF-8 `text` into `charset`, appending bytes to `dst` and returning bytes appended.
+pub fun EncodeInto(charset: Charset, text: String, mode: ErrorMode, var dst: List[U8]) -> I64 ! EncodingError {
+	EncodeIntoWithLimits(charset, text, mode, dst, EncodingLimits.Default())
+}
+
+/// Encodes UTF-8 `text` into `charset` into `dst` with explicit limits.
+pub fun EncodeIntoWithLimits(charset: Charset, text: String, mode: ErrorMode, dst: List[U8], limits: EncodingLimits) -> I64 ! EncodingError {
+	if limits.maxInputBytes < 0 || limits.maxOutputBytes < 0 {
+		return .Err(EncodingError.LimitExceeded("encoding: negative limit"))
+	}
+	if text.Len() > limits.maxInputBytes {
+		return .Err(EncodingError.LimitExceeded("encoding: input exceeds maxInputBytes"))
+	}
+	match charset {
+		.Ascii => EncodeAscii(text, mode, dst, limits.maxOutputBytes)
+		.Latin1 => EncodeLatin1(text, mode, dst, limits.maxOutputBytes)
+		.Windows1252 => EncodeWindows1252(text, mode, dst, limits.maxOutputBytes)
+		.Utf16Le => EncodeUtf16(text, false, mode, dst, limits.maxOutputBytes)
+		.Utf16Be => EncodeUtf16(text, true, mode, dst, limits.maxOutputBytes)
+		.Gbk => EncodeGbk(text, mode, dst, limits.maxOutputBytes)
+		.Gb18030 => EncodeGb18030(text, mode, dst, limits.maxOutputBytes)
+	}
+}

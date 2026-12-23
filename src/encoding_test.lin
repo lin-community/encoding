@@ -1,0 +1,784 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+import std.time
+
+fun HexDigit(b: U8) -> I64 {
+	if b >= b'0' && b <= b'9' { return (b - b'0') as I64 }
+	if b >= b'a' && b <= b'f' { return (b - b'a') as I64 + 10 }
+	if b >= b'A' && b <= b'F' { return (b - b'A') as I64 + 10 }
+	0
+}
+
+fun HexBytes(hex: String) -> List[U8] {
+	let out: List[U8] = []
+	let n = hex.Len()
+	var i: I64 = 0
+	for i + 1 < n {
+		let hi = HexDigit(hex.ByteAt(i))
+		let lo = HexDigit(hex.ByteAt(i + 1))
+		out.Push((hi << 4 | lo) as U8)
+		i += 2
+	}
+	out
+}
+
+fun HexOfBytes(data: Slice[U8]) -> String {
+	let digits = "0123456789abcdef"
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < data.Len() {
+		let b = data[i] as I64
+		sb.AppendByte(digits.ByteAt(b >> 4))
+		sb.AppendByte(digits.ByteAt(b & 15))
+		i += 1
+	}
+	sb.Build()
+}
+
+fun HexOfList(data: List[U8]) -> String {
+	HexOfBytes(data.AsSlice())
+}
+
+fun DecodeOk(t: ^testing.Test, charset: Charset, bytes: List[U8], mode: ErrorMode, label: String) -> String {
+	match Decode(charset, bytes.AsSlice(), mode) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(label + ": unexpected error: " + e.ToString())
+			""
+		}
+	}
+}
+
+fun EncodeOk(t: ^testing.Test, charset: Charset, text: String, mode: ErrorMode, label: String) -> List[U8] {
+	match Encode(charset, text, mode) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(label + ": unexpected error: " + e.ToString())
+			let empty: List[U8] = []
+			empty
+		}
+	}
+}
+
+fun ExpectDecodeErr(t: ^testing.Test, charset: Charset, bytes: List[U8], mode: ErrorMode, kind: EncodingErrorKind, label: String) {
+	match Decode(charset, bytes.AsSlice(), mode) {
+		.Ok(v) => t.Fail(label + ": expected " + kind.ToString() + ", got length " + v.Len().ToString())
+		.Err(e) => t.Equal(e.kind.ToString(), kind.ToString(), label)
+	}
+}
+
+fun ExpectEncodeErr(t: ^testing.Test, charset: Charset, text: String, mode: ErrorMode, kind: EncodingErrorKind, label: String) {
+	match Encode(charset, text, mode) {
+		.Ok(v) => t.Fail(label + ": expected " + kind.ToString() + ", got " + v.Len().ToString() + " bytes")
+		.Err(e) => t.Equal(e.kind.ToString(), kind.ToString(), label)
+	}
+}
+
+fun ExpectDecodeIntoErr(t: ^testing.Test, charset: Charset, bytes: List[U8], mode: ErrorMode, limits: EncodingLimits, kind: EncodingErrorKind, label: String) {
+	var dst: List[U8] = []
+	match DecodeIntoWithLimits(charset, bytes.AsSlice(), mode, dst, limits) {
+		.Ok(n) => t.Fail(label + ": expected " + kind.ToString() + ", got " + n.ToString() + " bytes")
+		.Err(e) => t.Equal(e.kind.ToString(), kind.ToString(), label)
+	}
+}
+
+fun CpStr(cp: I64) -> String {
+	let out: List[U8] = []
+	AppendUtf8(out, cp)
+	String.FromBytes(out)
+}
+
+fun JoinJamo(cp: I64) -> String {
+	let s = cp - 0xAC00
+	let l = 0x1100 + s / 588
+	let v = 0x1161 + s % 588 / 28
+	let t = s % 28
+	let out: List[U8] = []
+	AppendUtf8(out, l)
+	AppendUtf8(out, v)
+	if t > 0 {
+		AppendUtf8(out, 0x11A7 + t)
+	}
+	String.FromBytes(out)
+}
+
+fun BuildMixedText(targetBytes: I64) -> String {
+	let sb = StringBuilder.New()
+	let unit = "中文测试你好世界汉字ABC123abc!? \n"
+	for sb.Len() < targetBytes {
+		sb.Append(unit)
+	}
+	sb.Build()
+}
+
+// --- Layer 1: golden / functional vectors ---
+
+@Test
+fun TestAsciiLatin1Windows1252Golden(t: ^testing.Test) {
+	let ascii: List[U8] = []
+	var i: I64 = 0
+	for i < 128 {
+		ascii.Push(i as U8)
+		i += 1
+	}
+	let asciiText = DecodeOk(t, .Ascii, ascii, .Strict, "ascii decode 0..127")
+	t.Equal(asciiText, String.FromBytes(ascii))
+	let asciiBack = EncodeOk(t, .Ascii, asciiText, .Strict, "ascii encode 0..127")
+	t.Equal(HexOfList(asciiBack), HexOfList(ascii))
+
+	i = 128
+	for i < 256 {
+		let one: List[U8] = [i as U8]
+		ExpectDecodeErr(t, .Ascii, one, .Strict, .InvalidSequence, "ascii high byte " + i.ToString())
+		let rep = DecodeOk(t, .Ascii, one, .Replace, "ascii replace " + i.ToString())
+		t.Equal(rep, "�")
+		i += 1
+	}
+	ExpectEncodeErr(t, .Ascii, "é", .Strict, .UnmappableChar, "ascii encode é")
+	let asciiRep = EncodeOk(t, .Ascii, "é", .Replace, "ascii encode é replace")
+	t.Equal(HexOfList(asciiRep), "3f")
+
+	// Latin-1 maps every byte 0x00..0xFF to the same code point and round-trips all 256.
+	let all256: List[U8] = []
+	i = 0
+	for i < 256 {
+		all256.Push(i as U8)
+		i += 1
+	}
+	let latinAll = DecodeOk(t, .Latin1, all256, .Strict, "latin1 all bytes")
+	let latinBack = EncodeOk(t, .Latin1, latinAll, .Strict, "latin1 all roundtrip")
+	t.Equal(HexOfList(latinBack), HexOfList(all256))
+	t.Equal(DecodeOk(t, .Latin1, [0xE9 as U8], .Strict, "latin1 é"), "é")
+	t.Equal(DecodeOk(t, .Latin1, [0x80 as U8], .Strict, "latin1 U+0080"), "")
+	t.Equal(DecodeOk(t, .Latin1, [0xFF as U8], .Strict, "latin1 ÿ"), "ÿ")
+	ExpectEncodeErr(t, .Latin1, "€", .Strict, .UnmappableChar, "latin1 encode €")
+	let latinRep = EncodeOk(t, .Latin1, "€", .Replace, "latin1 replace")
+	t.Equal(HexOfList(latinRep), "3f")
+
+	// Windows-1252 specials and undefined bytes.
+	t.Equal(DecodeOk(t, .Windows1252, [0x80 as U8], .Strict, "cp1252 80"), "€")
+	t.Equal(DecodeOk(t, .Windows1252, [0x82 as U8], .Strict, "cp1252 82"), "‚")
+	t.Equal(DecodeOk(t, .Windows1252, [0x85 as U8], .Strict, "cp1252 85"), "…")
+	t.Equal(DecodeOk(t, .Windows1252, [0x91 as U8], .Strict, "cp1252 91"), "‘")
+	t.Equal(DecodeOk(t, .Windows1252, [0x93 as U8], .Strict, "cp1252 93"), "“")
+	t.Equal(DecodeOk(t, .Windows1252, [0x96 as U8], .Strict, "cp1252 96"), "–")
+	t.Equal(DecodeOk(t, .Windows1252, [0x99 as U8], .Strict, "cp1252 99"), "™")
+	t.Equal(DecodeOk(t, .Windows1252, [0x9F as U8], .Strict, "cp1252 9f"), "Ÿ")
+	let undefs: Slice[U8] = [0x81 as U8, 0x8D as U8, 0x8F as U8, 0x90 as U8, 0x9D as U8]
+	for b in undefs {
+		let one: List[U8] = [b]
+		ExpectDecodeErr(t, .Windows1252, one, .Strict, .InvalidSequence, "cp1252 undef " + (b as I64).ToString())
+		t.Equal(DecodeOk(t, .Windows1252, one, .Replace, "cp1252 undef replace"), "�")
+	}
+	let cpBytes: List[U8] = []
+	i = 0
+	for i < 256 {
+		let defined = !(i == 0x81 || i == 0x8D || i == 0x8F || i == 0x90 || i == 0x9D)
+		if defined {
+			cpBytes.Push(i as U8)
+		}
+		i += 1
+	}
+	let cpAll = DecodeOk(t, .Windows1252, cpBytes, .Strict, "cp1252 all defined")
+	let cpBack = EncodeOk(t, .Windows1252, cpAll, .Strict, "cp1252 all roundtrip")
+	t.Equal(HexOfList(cpBack), HexOfList(cpBytes))
+	t.Equal(HexOfList(EncodeOk(t, .Windows1252, "€ŸŒœŸ", .Strict, "cp1252 encode specials")), "809f8c9c9f")
+	ExpectEncodeErr(t, .Windows1252, "中", .Strict, .UnmappableChar, "cp1252 encode 中")
+	t.Equal(HexOfList(EncodeOk(t, .Windows1252, "中", .Replace, "cp1252 replace")), "3f")
+}
+
+@Test
+fun TestUtf16BomAndSurrogatesGolden(t: ^testing.Test) {
+	match DetectUtf16Bom(HexBytes("fffe").AsSlice()) {
+		.Some(cs) => match cs {
+			.Utf16Le => t.Assert(true, "le bom")
+			_ => t.Fail("fffe must detect Utf16Le")
+		}
+		.None => t.Fail("fffe must detect a BOM")
+	}
+	match DetectUtf16Bom(HexBytes("feff").AsSlice()) {
+		.Some(cs) => match cs {
+			.Utf16Be => t.Assert(true, "be bom")
+			_ => t.Fail("feff must detect Utf16Be")
+		}
+		.None => t.Fail("feff must detect a BOM")
+	}
+	match DetectUtf16Bom(HexBytes("0000").AsSlice()) {
+		.Some(_) => t.Fail("0000 is not a UTF-16 BOM")
+		.None => t.Assert(true, "no bom 0000")
+	}
+	match DetectUtf16Bom(HexBytes("ff").AsSlice()) {
+		.Some(_) => t.Fail("one byte cannot be a BOM")
+		.None => t.Assert(true, "no bom one byte")
+	}
+	match DetectUtf16Bom(HexBytes("").AsSlice()) {
+		.Some(_) => t.Fail("empty cannot be a BOM")
+		.None => t.Assert(true, "no bom empty")
+	}
+
+	let leBom = HexBytes("fffe41004200")
+	t.Equal(DecodeOk(t, .Utf16Le, leBom, .Strict, "utf16le bom AB"), "AB")
+	let beBom = HexBytes("feff00410042")
+	t.Equal(DecodeOk(t, .Utf16Be, beBom, .Strict, "utf16be bom AB"), "AB")
+	let emptyBytes: List[U8] = []
+	t.Equal(DecodeOk(t, .Utf16Le, emptyBytes, .Strict, "utf16le empty"), "")
+	t.Equal(DecodeOk(t, .Utf16Be, emptyBytes, .Strict, "utf16be empty"), "")
+
+	let emoji = "😀"
+	t.Equal(DecodeOk(t, .Utf16Le, HexBytes("3dd800de"), .Strict, "utf16le emoji"), emoji)
+	t.Equal(DecodeOk(t, .Utf16Be, HexBytes("d83dde00"), .Strict, "utf16be emoji"), emoji)
+	t.Equal(HexOfList(EncodeOk(t, .Utf16Le, emoji, .Strict, "encode emoji le")), "3dd800de")
+	t.Equal(HexOfList(EncodeOk(t, .Utf16Be, emoji, .Strict, "encode emoji be")), "d83dde00")
+	t.Equal(HexOfList(EncodeOk(t, .Utf16Le, "中", .Strict, "encode 中 le")), "2d4e")
+	t.Equal(HexOfList(EncodeOk(t, .Utf16Be, "中", .Strict, "encode 中 be")), "4e2d")
+
+	let mixed = "Aé中😀𐐷Z"
+	let leBytes = EncodeOk(t, .Utf16Le, mixed, .Strict, "encode mixed le")
+	let beBytes = EncodeOk(t, .Utf16Be, mixed, .Strict, "encode mixed be")
+	t.Assert(leBytes.Len() % 2 == 0)
+	t.Assert(beBytes.Len() % 2 == 0)
+	t.Equal(DecodeOk(t, .Utf16Le, leBytes, .Strict, "decode mixed le"), mixed)
+	t.Equal(DecodeOk(t, .Utf16Be, beBytes, .Strict, "decode mixed be"), mixed)
+}
+
+@Test
+fun TestGbkGoldenAndAllMappingsRoundTrip(t: ^testing.Test) {
+	t.Equal(DecodeOk(t, .Gbk, HexBytes("d6d0cec4"), .Strict, "gbk 中文"), "中文")
+	t.Equal(HexOfList(EncodeOk(t, .Gbk, "中文", .Strict, "encode 中文")), "d6d0cec4")
+	t.Equal(DecodeOk(t, .Gbk, HexBytes("c4e3bac3"), .Strict, "gbk 你好"), "你好")
+	t.Equal(DecodeOk(t, .Gbk, HexBytes("b2e2cad4"), .Strict, "gbk 测试"), "测试")
+	t.Equal(DecodeOk(t, .Gbk, HexBytes("babad7d6"), .Strict, "gbk 汉字"), "汉字")
+	t.Equal(DecodeOk(t, .Gbk, HexBytes("a3aca3a1"), .Strict, "gbk full-width punct"), "，！")
+	t.Equal(DecodeOk(t, .Gbk, HexBytes("0d0a"), .Strict, "gbk ascii"), "\r\n")
+
+	// Exhaustive: every defined GBK two-byte code point round-trips exactly.
+	let trails: List[U8] = []
+	var tr: I64 = 0x40
+	for tr < 0xFF {
+		if tr != 0x7F {
+			trails.Push(tr as U8)
+		}
+		tr += 1
+	}
+	t.Equal(trails.Len(), 190)
+	var validCount: I64 = 0
+	var lead: I64 = 0x81
+	for lead <= 0xFE {
+		for trail in trails {
+			let pair: List[U8] = [lead as U8, trail]
+			let pos = GbPosition(lead, trail as I64)
+			if GbkValidAt(pos) {
+				validCount += 1
+				let s = DecodeOk(t, .Gbk, pair, .Strict, "gbk decode pair")
+				let back = EncodeOk(t, .Gbk, s, .Strict, "gbk encode pair")
+				if HexOfList(back) != HexOfList(pair) {
+					t.Fail("gbk roundtrip mismatch at lead=" + lead.ToString() + " trail=" + (trail as I64).ToString())
+					return
+				}
+				if s.Len() == 0 {
+					t.Fail("gbk decoded empty string")
+					return
+				}
+			}
+		}
+		lead += 1
+	}
+	t.Assert(validCount >= 21791, "GBK must cover all 21,791 Python-gbk mappings (includes 6,763 level-1/2 hanzi)")
+}
+
+@Test
+fun TestGb18030FourByteAndSpecialVectors(t: ^testing.Test) {
+	let vectors: Slice[String] = ["81308130", "81308436", "90308130", "9439fc36", "e3329a35", "a2e3", "a8bc"]
+	let texts: Slice[String] = ["", "¥", "𐀀", "😀", "􏿿", "€", ""]
+	var i: I64 = 0
+	for i < vectors.Len() {
+		let raw = HexBytes(vectors[i])
+		let s = DecodeOk(t, .Gb18030, raw, .Strict, "gb18030 decode " + vectors[i])
+		t.Equal(s, texts[i])
+		let back = EncodeOk(t, .Gb18030, s, .Strict, "gb18030 encode " + vectors[i])
+		t.Equal(HexOfList(back), vectors[i], "gb18030 roundtrip " + vectors[i])
+		i += 1
+	}
+	// GBK rejects GB18030-only mappings (Euro and PUA range) in Strict mode.
+	ExpectDecodeErr(t, .Gbk, HexBytes("a2e3"), .Strict, .InvalidSequence, "gbk rejects euro two-byte")
+	ExpectDecodeErr(t, .Gbk, HexBytes("a8bc"), .Strict, .InvalidSequence, "gbk rejects pua two-byte")
+	ExpectEncodeErr(t, .Gbk, "€", .Strict, .UnmappableChar, "gbk encode euro")
+	ExpectEncodeErr(t, .Gbk, "😀", .Strict, .UnmappableChar, "gbk encode emoji")
+	t.Equal(HexOfList(EncodeOk(t, .Gbk, "😀", .Replace, "gbk replace emoji")), "3f")
+	// GB18030 is a strict superset: GBK bytes decode identically.
+	t.Equal(DecodeOk(t, .Gb18030, HexBytes("d6d0cec4"), .Strict, "gb18030 decodes gbk bytes"), "中文")
+}
+
+@Test
+fun TestNormalizeOfficialAndUnicodeVectors(t: ^testing.Test) {
+	let inputs: Slice[String] = ["Å", "Å", "é", "ạ", "ậ", "ậ", "ậ", "가", "힣", "각", "𝅗𝅥", "𝅗𝅥", "ཱི", "ཱི", "̈́", "̈́", "ẹ́", "ẹ́", "ᾂ", "ᾧ", "ﬃ", "ｆｆｉ", "Ω", "Ω", "À̀", "à", "각", "각", "กำ", "กํา", "𝅗𝅥", "𝅗𝅥", "𪘀", "𪘀"]
+	let expectedNfd: Slice[String] = ["Å", "Å", "é", "ạ", "ậ", "ậ", "ậ", "가", "힣", "각", "𝅗𝅥", "𝅗𝅥", "ཱི", "ཱི", "̈́", "̈́", "ẹ́", "ẹ́", "ᾂ", "ᾧ", "ﬃ", "ｆｆｉ", "Ω", "Ω", "À̀", "à", "각", "각", "กำ", "กํา", "𝅗𝅥", "𝅗𝅥", "𪘀", "𪘀"]
+	let expectedNfc: Slice[String] = ["Å", "Å", "é", "ạ", "ậ", "ậ", "ậ", "가", "힣", "각", "𝅗𝅥", "𝅗𝅥", "ཱི", "ཱི", "̈́", "̈́", "ẹ́", "ẹ́", "ᾂ", "ᾧ", "ﬃ", "ｆｆｉ", "Ω", "Ω", "À̀", "à", "각", "각", "กำ", "กํา", "𝅗𝅥", "𝅗𝅥", "𪘀", "𪘀"]
+	var i: I64 = 0
+	for i < inputs.Len() {
+		let src = inputs[i]
+		match NormalizeNfd(src) {
+			.Ok(v) => {
+				t.Equal(v, expectedNfd[i], "NFD vector " + i.ToString())
+				match NormalizeNfc(v) {
+					.Ok(back) => t.Equal(back, expectedNfc[i], "NFC of NFD vector " + i.ToString())
+					.Err(e) => t.Fail("NFC of NFD failed: " + e.ToString())
+				}
+			}
+			.Err(e) => t.Fail("NFD failed: " + e.ToString())
+		}
+		match NormalizeNfc(src) {
+			.Ok(v) => t.Equal(v, expectedNfc[i], "NFC vector " + i.ToString())
+			.Err(e) => t.Fail("NFC failed: " + e.ToString())
+		}
+		// Idempotence: NFC(NFC(x)) == NFC(x) and NFD(NFC(x)) == NFD(x).
+		match NormalizeNfc(src) {
+			.Ok(nfc1) => {
+				match NormalizeNfc(nfc1) {
+					.Ok(nfc2) => t.Equal(nfc2, nfc1, "NFC idempotent " + i.ToString())
+					.Err(e) => t.Fail("NFC twice failed: " + e.ToString())
+				}
+				match NormalizeNfd(nfc1) {
+					.Ok(nfdOfNfc) => {
+						match NormalizeNfd(src) {
+							.Ok(nfdOfSrc) => t.Equal(nfdOfNfc, nfdOfSrc, "NFD(NFC(x))==NFD(x) " + i.ToString())
+							.Err(e) => t.Fail("NFD failed: " + e.ToString())
+						}
+					}
+					.Err(e) => t.Fail("NFD of NFC failed: " + e.ToString())
+				}
+			}
+			.Err(e) => t.Fail("NFC failed: " + e.ToString())
+		}
+		i += 1
+	}
+}
+
+@Test
+fun TestNormalizeHangulAllSyllables(t: ^testing.Test) {
+	var cp: I64 = 0xAC00
+	for cp <= 0xD7A3 {
+		let s = CpStr(cp)
+		let expectedNfd = JoinJamo(cp)
+		match NormalizeNfd(s) {
+			.Ok(nfd) => {
+				if nfd != expectedNfd {
+					t.Fail("Hangul NFD mismatch at U+" + cp.ToString())
+					return
+				}
+				match NormalizeNfc(nfd) {
+					.Ok(nfc) => {
+						if nfc != s {
+							t.Fail("Hangul NFC roundtrip mismatch at U+" + cp.ToString())
+							return
+						}
+					}
+					.Err(e) => {
+						t.Fail("Hangul NFC failed: " + e.ToString())
+						return
+					}
+				}
+			}
+			.Err(e) => {
+				t.Fail("Hangul NFD failed: " + e.ToString())
+				return
+			}
+		}
+		cp += 1
+	}
+	t.Assert(true, "all 11,172 Hangul syllables normalize algorithmically")
+}
+
+// --- Layer 2: adversarial & limits ---
+
+@Test
+fun TestAdversarialInvalidSequencesAndReplace(t: ^testing.Test) {
+	ExpectDecodeErr(t, .Ascii, HexBytes("80"), .Strict, .InvalidSequence, "ascii 0x80")
+	t.Equal(DecodeOk(t, .Ascii, HexBytes("80"), .Replace, "ascii 0x80 replace"), "�")
+	ExpectDecodeErr(t, .Windows1252, HexBytes("81"), .Strict, .InvalidSequence, "cp1252 0x81")
+	t.Equal(DecodeOk(t, .Windows1252, HexBytes("81"), .Replace, "cp1252 replace"), "�")
+
+	ExpectDecodeErr(t, .Utf16Le, HexBytes("00d8"), .Strict, .InvalidSequence, "utf16le lone high")
+	ExpectDecodeErr(t, .Utf16Le, HexBytes("00dc"), .Strict, .InvalidSequence, "utf16le lone low")
+	ExpectDecodeErr(t, .Utf16Le, HexBytes("00d84100"), .Strict, .InvalidSequence, "utf16le high then non-low")
+	ExpectDecodeErr(t, .Utf16Le, HexBytes("41"), .Strict, .TruncatedSequence, "utf16le odd byte")
+	ExpectDecodeErr(t, .Utf16Le, HexBytes("4100ff"), .Strict, .TruncatedSequence, "utf16le trailing odd byte")
+	ExpectDecodeErr(t, .Utf16Be, HexBytes("d800"), .Strict, .InvalidSequence, "utf16be lone high")
+	ExpectDecodeErr(t, .Utf16Be, HexBytes("dc00"), .Strict, .InvalidSequence, "utf16be lone low")
+	ExpectDecodeErr(t, .Utf16Be, HexBytes("ff"), .Strict, .TruncatedSequence, "utf16be one byte")
+	t.Equal(DecodeOk(t, .Utf16Le, HexBytes("00d8"), .Replace, "utf16le lone high replace"), "�")
+	t.Equal(DecodeOk(t, .Utf16Le, HexBytes("00dc"), .Replace, "utf16le lone low replace"), "�")
+	t.Equal(DecodeOk(t, .Utf16Le, HexBytes("00d84100"), .Replace, "utf16le high non-low replace"), "�A")
+	t.Equal(DecodeOk(t, .Utf16Le, HexBytes("41"), .Replace, "utf16le odd replace"), "�")
+
+	ExpectDecodeErr(t, .Gbk, HexBytes("81"), .Strict, .TruncatedSequence, "gbk truncated lead")
+	ExpectDecodeErr(t, .Gbk, HexBytes("ff"), .Strict, .InvalidSequence, "gbk invalid lead ff")
+	ExpectDecodeErr(t, .Gbk, HexBytes("817f"), .Strict, .InvalidSequence, "gbk invalid trail 7f")
+	t.Equal(DecodeOk(t, .Gbk, HexBytes("ff"), .Replace, "gbk replace ff"), "�")
+	t.Equal(DecodeOk(t, .Gbk, HexBytes("81"), .Replace, "gbk replace truncated"), "�")
+	t.Equal(DecodeOk(t, .Gbk, HexBytes("a2e3"), .Replace, "gbk replace pua/euro"), "�")
+	t.Equal(DecodeOk(t, .Gbk, HexBytes("8130"), .Replace, "gbk replace 8130"), "�0")
+
+	ExpectDecodeErr(t, .Gb18030, HexBytes("8130"), .Strict, .TruncatedSequence, "gb18030 truncated 4b")
+	ExpectDecodeErr(t, .Gb18030, HexBytes("813081"), .Strict, .TruncatedSequence, "gb18030 truncated 4b len3")
+	ExpectDecodeErr(t, .Gb18030, HexBytes("e3329a36"), .Strict, .InvalidSequence, "gb18030 pointer beyond max")
+	ExpectDecodeErr(t, .Gb18030, HexBytes("8130817f"), .Strict, .InvalidSequence, "gb18030 bad 4th byte")
+	ExpectDecodeErr(t, .Gb18030, HexBytes("81307f81"), .Strict, .InvalidSequence, "gb18030 bad 3rd byte")
+	ExpectDecodeErr(t, .Gb18030, HexBytes("80"), .Strict, .InvalidSequence, "gb18030 byte 0x80")
+	t.Equal(DecodeOk(t, .Gb18030, HexBytes("e3329a36"), .Replace, "gb18030 replace overflow"), "�")
+	t.Equal(DecodeOk(t, .Gb18030, HexBytes("8130"), .Replace, "gb18030 replace truncated"), "�")
+
+	// Invalid UTF-8 input to encoders / normalization.
+	let badUtf8: List[U8] = [0xFF]
+	let badText = String.FromBytes(badUtf8)
+	ExpectEncodeErr(t, .Gbk, badText, .Strict, .InvalidSequence, "encode invalid utf8")
+	t.Equal(HexOfList(EncodeOk(t, .Gbk, badText, .Replace, "encode invalid utf8 replace")), "3f")
+	let truncUtf8: List[U8] = [0xE4, 0xB8]
+	let truncText = String.FromBytes(truncUtf8)
+	ExpectEncodeErr(t, .Gbk, truncText, .Strict, .TruncatedSequence, "encode truncated utf8")
+	match NormalizeNfd(badText) {
+		.Ok(_) => t.Fail("normalize invalid utf8 must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), EncodingErrorKind.InvalidSequence.ToString(), "normalize invalid utf8")
+	}
+	match NormalizeNfc(truncText) {
+		.Ok(_) => t.Fail("normalize truncated utf8 must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), EncodingErrorKind.TruncatedSequence.ToString(), "normalize truncated utf8")
+	}
+}
+
+@Test
+fun TestLimitsBoundaryAndIntoReuse(t: ^testing.Test) {
+	let txt = "abc"
+	let abc = HexBytes("616263")
+	let lim3 = EncodingLimits{ maxInputBytes: 3; maxOutputBytes: 100 }
+	let lim2 = EncodingLimits{ maxInputBytes: 2; maxOutputBytes: 100 }
+	match DecodeWithLimits(.Ascii, abc.AsSlice(), .Strict, lim3) {
+		.Ok(v) => t.Equal(v, txt, "decode input limit exact")
+		.Err(e) => t.Fail("decode at limit failed: " + e.ToString())
+	}
+	match DecodeWithLimits(.Ascii, abc.AsSlice(), .Strict, lim2) {
+		.Ok(_) => t.Fail("decode input limit+1 must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), EncodingErrorKind.LimitExceeded.ToString(), "decode maxInput limit+1")
+	}
+	match EncodeWithLimits(.Ascii, txt, .Strict, lim3) {
+		.Ok(v) => t.Equal(HexOfList(v), "616263", "encode input limit exact")
+		.Err(e) => t.Fail("encode at limit failed: " + e.ToString())
+	}
+	match EncodeWithLimits(.Ascii, txt, .Strict, lim2) {
+		.Ok(_) => t.Fail("encode input limit+1 must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), EncodingErrorKind.LimitExceeded.ToString(), "encode maxInput limit+1")
+	}
+
+	let eacute = HexBytes("e9")
+	let out2 = EncodingLimits{ maxInputBytes: 100; maxOutputBytes: 2 }
+	let out1 = EncodingLimits{ maxInputBytes: 100; maxOutputBytes: 1 }
+	match DecodeWithLimits(.Latin1, eacute.AsSlice(), .Strict, out2) {
+		.Ok(v) => t.Equal(v, "é", "decode output limit exact")
+		.Err(e) => t.Fail("decode output at limit failed: " + e.ToString())
+	}
+	match DecodeWithLimits(.Latin1, eacute.AsSlice(), .Strict, out1) {
+		.Ok(_) => t.Fail("decode output limit-1 must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), EncodingErrorKind.LimitExceeded.ToString(), "decode maxOutput limit-1")
+	}
+	let zhong = HexBytes("d6d0")
+	let zhongOut3 = EncodingLimits{ maxInputBytes: 100; maxOutputBytes: 3 }
+	let zhongOut2 = EncodingLimits{ maxInputBytes: 100; maxOutputBytes: 2 }
+	match DecodeWithLimits(.Gbk, zhong.AsSlice(), .Strict, zhongOut3) {
+		.Ok(v) => t.Equal(v, "中", "gbk decode output limit exact")
+		.Err(e) => t.Fail("gbk decode at output limit failed: " + e.ToString())
+	}
+	match DecodeWithLimits(.Gbk, zhong.AsSlice(), .Strict, zhongOut2) {
+		.Ok(_) => t.Fail("gbk decode output limit-1 must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), EncodingErrorKind.LimitExceeded.ToString(), "gbk maxOutput limit-1")
+	}
+	match EncodeWithLimits(.Gbk, "中", .Strict, zhongOut2) {
+		.Ok(v) => t.Equal(HexOfList(v), "d6d0", "gbk encode output limit exact")
+		.Err(e) => t.Fail("gbk encode at limit failed: " + e.ToString())
+	}
+	match EncodeWithLimits(.Gbk, "中", .Strict, out1) {
+		.Ok(_) => t.Fail("gbk encode output limit-1 must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), EncodingErrorKind.LimitExceeded.ToString(), "gbk encode maxOutput limit-1")
+	}
+	let outFffd3 = EncodingLimits{ maxInputBytes: 100; maxOutputBytes: 3 }
+	let outFffd2 = EncodingLimits{ maxInputBytes: 100; maxOutputBytes: 2 }
+	match DecodeWithLimits(.Ascii, HexBytes("80").AsSlice(), .Replace, outFffd3) {
+		.Ok(v) => t.Equal(v, "�", "replace output limit exact")
+		.Err(e) => t.Fail("replace output limit failed: " + e.ToString())
+	}
+	match DecodeWithLimits(.Ascii, HexBytes("80").AsSlice(), .Replace, outFffd2) {
+		.Ok(_) => t.Fail("replace output limit-1 must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), EncodingErrorKind.LimitExceeded.ToString(), "replace maxOutput limit-1")
+	}
+	let neg = EncodingLimits{ maxInputBytes: -1; maxOutputBytes: 10 }
+	ExpectDecodeIntoErr(t, .Ascii, abc, .Strict, neg, .LimitExceeded, "negative input limit")
+	let negOut = EncodingLimits{ maxInputBytes: 10; maxOutputBytes: -1 }
+	ExpectDecodeIntoErr(t, .Ascii, abc, .Strict, negOut, .LimitExceeded, "negative output limit")
+
+	// *Into APIs append and report bytes written.
+	var dst: List[U8] = [0x41 as U8]
+	match DecodeInto(.Ascii, HexBytes("4243").AsSlice(), .Strict, var dst) {
+		.Ok(n) => {
+			t.Equal(n, 2, "DecodeInto written count")
+			t.Equal(HexOfList(dst), "414243", "DecodeInto appends")
+		}
+		.Err(e) => t.Fail("DecodeInto failed: " + e.ToString())
+	}
+	var edst: List[U8] = [0x7A as U8]
+	match EncodeInto(.Utf16Le, "A", .Strict, var edst) {
+		.Ok(n) => {
+			t.Equal(n, 2, "EncodeInto written count")
+			t.Equal(HexOfList(edst), "7a4100", "EncodeInto appends")
+		}
+		.Err(e) => t.Fail("EncodeInto failed: " + e.ToString())
+	}
+}
+
+// --- Layer 3: stress, differential, scaling, concurrency ---
+
+@Test
+fun TestScalingLinearGbkEncodeDecode(t: ^testing.Test) {
+	let smallText = BuildMixedText(32768)
+	let largeText = BuildMixedText(327680)
+	// Warm up code paths.
+	_ = EncodeOk(t, .Gbk, smallText, .Strict, "warmup encode")
+	let smallBytes = EncodeOk(t, .Gbk, smallText, .Strict, "scale small encode")
+	// Encode timing: 10x input must stay within 20x time (linear behaviour).
+	let t0 = time.NowNanos()
+	let smallEnc = EncodeOk(t, .Gbk, smallText, .Strict, "time small encode")
+	let dtSmallEnc = time.NowNanos() - t0
+	let t1 = time.NowNanos()
+	let largeEnc = EncodeOk(t, .Gbk, largeText, .Strict, "time large encode")
+	let dtLargeEnc = time.NowNanos() - t1
+	t.Assert(smallEnc.Len() > 0 && largeEnc.Len() > 0, "encode outputs non-empty")
+	if dtSmallEnc > 100000 {
+		t.Assert(dtLargeEnc <= dtSmallEnc * 20, "GBK encode t(10N)/t(N) <= 20 (small=" + dtSmallEnc.ToString() + " large=" + dtLargeEnc.ToString() + ")")
+	}
+	// Decode timing: same linearity bound.
+	let t2 = time.NowNanos()
+	let smallDec = DecodeOk(t, .Gbk, smallBytes, .Strict, "time small decode")
+	let dtSmallDec = time.NowNanos() - t2
+	let t3 = time.NowNanos()
+	let largeDec = DecodeOk(t, .Gbk, largeEnc, .Strict, "time large decode")
+	let dtLargeDec = time.NowNanos() - t3
+	if dtSmallDec > 100000 {
+		t.Assert(dtLargeDec <= dtSmallDec * 20, "GBK decode t(10N)/t(N) <= 20 (small=" + dtSmallDec.ToString() + " large=" + dtLargeDec.ToString() + ")")
+	}
+	// Verify large decode actually preserved content length.
+	t.Assert(largeDec.Len() == largeText.Len(), "large decode length matches input")
+	t.Assert(smallDec.Len() == smallText.Len(), "small decode length matches input")
+}
+
+@Test
+fun TestLargeMixedGb18030AndNfcNfdIdempotence(t: ^testing.Test) {
+	let text = BuildMixedText(1048576)
+	t.Assert(text.Len() >= 1048576, "stress text is at least 1 MiB")
+	let gbBytes = EncodeOk(t, .Gb18030, text, .Strict, "encode 1MiB gb18030")
+	for b in gbBytes {
+		if b as I64 > 0x7F && b as I64 < 0x81 {
+			t.Fail("invalid high lead byte emitted")
+			return
+		}
+	}
+	t.Equal(DecodeOk(t, .Gb18030, gbBytes, .Strict, "decode 1MiB gb18030"), text)
+	let gbkBytes = EncodeOk(t, .Gbk, text, .Strict, "encode 1MiB gbk")
+	t.Equal(DecodeOk(t, .Gbk, gbkBytes, .Strict, "decode 1MiB gbk"), text)
+
+	// NFC/NFD idempotence on mixed 1 MiB text.
+	match NormalizeNfc(text) {
+		.Ok(nfc1) => {
+			t.Equal(nfc1, text, "NFC of precomposed mixed text is identity")
+			match NormalizeNfc(nfc1) {
+				.Ok(nfc2) => t.Equal(nfc2, nfc1, "NFC(NFC(x)) == NFC(x)")
+				.Err(e) => t.Fail("NFC twice failed: " + e.ToString())
+			}
+			match NormalizeNfd(nfc1) {
+				.Ok(nfdOfNfc) => {
+					match NormalizeNfd(text) {
+						.Ok(nfdText) => t.Equal(nfdOfNfc, nfdText, "NFD(NFC(x)) == NFD(x)")
+						.Err(e) => t.Fail("NFD failed: " + e.ToString())
+					}
+				}
+				.Err(e) => t.Fail("NFD of NFC failed: " + e.ToString())
+			}
+		}
+		.Err(e) => t.Fail("NFC 1MiB failed: " + e.ToString())
+	}
+}
+
+@Test
+fun TestDifferentialDeterministicRoundTrips(t: ^testing.Test) {
+	// Deterministic pseudo-random 200-step mixed differential across every batch of charsets.
+	var state: U64 = 0x9E3779B97F4A7C15 as U64
+	let samples: Slice[String] = ["", "A", "z", "0", "é", "ÿ", "€", "™", "，", "！", "中文测试", "你好世界", "汉字", "😀", "𠀀", "􏿿", "ậ", "각", "mixed 中英 123 !@#", "line\nfeed\ttab"]
+	var step: I64 = 0
+	for step < 200 {
+		state = state * 6364136223846793005 as U64 + 1442695040888963407 as U64
+		let idx = ((state >> 33 as U64) % samples.Len() as U64) as I64
+		let s = samples[idx]
+		// Always-decodable Unicode: UTF-16LE/BE and NFC/NFD round-trips must be exact.
+		let le = EncodeOk(t, .Utf16Le, s, .Strict, "diff utf16le encode")
+		t.Equal(DecodeOk(t, .Utf16Le, le, .Strict, "diff utf16le decode"), s, "diff utf16le roundtrip step " + step.ToString())
+		let be = EncodeOk(t, .Utf16Be, s, .Strict, "diff utf16be encode")
+		t.Equal(DecodeOk(t, .Utf16Be, be, .Strict, "diff utf16be decode"), s, "diff utf16be roundtrip step " + step.ToString())
+		match NormalizeNfd(s) {
+			.Ok(nfd) => match NormalizeNfc(nfd) {
+				.Ok(nfc) => {
+					match NormalizeNfc(nfc) {
+						.Ok(nfc2) => t.Equal(nfc2, nfc, "diff nfc idempotent step " + step.ToString())
+						.Err(e) => t.Fail("diff nfc twice failed: " + e.ToString())
+					}
+					match NormalizeNfd(nfc) {
+						.Ok(nfdOfNfc) => t.Equal(nfdOfNfc, nfd, "diff nfd(nfc)==nfd step " + step.ToString())
+						.Err(e) => t.Fail("diff nfd of nfc failed: " + e.ToString())
+					}
+				}
+				.Err(e) => t.Fail("diff nfc failed: " + e.ToString())
+			}
+			.Err(e) => t.Fail("diff nfd failed: " + e.ToString())
+		}
+		// GB18030 covers every Unicode scalar; decode(encode) must be exact.
+		let gb = EncodeOk(t, .Gb18030, s, .Strict, "diff gb18030 encode")
+		t.Equal(DecodeOk(t, .Gb18030, gb, .Strict, "diff gb18030 decode"), s, "diff gb18030 roundtrip step " + step.ToString())
+		step += 1
+	}
+	// Every GB18030 two-byte lead/trail combination decodes and re-encodes to itself.
+	let trails: List[U8] = []
+	var tr: I64 = 0x40
+	for tr < 0xFF {
+		if tr != 0x7F {
+			trails.Push(tr as U8)
+		}
+		tr += 1
+	}
+	var lead: I64 = 0x81
+	for lead <= 0xFE {
+		for trail in trails {
+			let pair: List[U8] = [lead as U8, trail]
+			let s = DecodeOk(t, .Gb18030, pair, .Strict, "gb18030 exhaustive decode")
+			let back = EncodeOk(t, .Gb18030, s, .Strict, "gb18030 exhaustive encode")
+			if HexOfList(back) != HexOfList(pair) {
+				t.Fail("gb18030 exhaustive roundtrip mismatch at " + lead.ToString() + ":" + (trail as I64).ToString())
+				return
+			}
+		}
+		lead += 1
+	}
+}
+
+fun RaceWorker(seed: U64, iters: I64) -> Bool {
+	let gbkBytes = HexBytes("d6d0cec4c4e3bac3b2e2cad4babad7d6")
+	let text = "中文你好测试汉字"
+	let utf16 = HexBytes("2d4e8765604f7d594b6dd58b496c575b")
+	let emojiG = HexBytes("9439fc36")
+	var ok = true
+	var i: I64 = 0
+	for i < iters {
+		match Decode(.Gbk, gbkBytes.AsSlice(), .Strict) {
+			.Ok(v) => {
+				if v != text {
+					ok = false
+				}
+			}
+			.Err(_) => {
+				ok = false
+			}
+		}
+		match Encode(.Gbk, text, .Strict) {
+			.Ok(v) => {
+				if HexOfList(v) != "d6d0cec4c4e3bac3b2e2cad4babad7d6" {
+					ok = false
+				}
+			}
+			.Err(_) => {
+				ok = false
+			}
+		}
+		match Decode(.Gb18030, emojiG.AsSlice(), .Strict) {
+			.Ok(v) => {
+				if v != "😀" {
+					ok = false
+				}
+			}
+			.Err(_) => {
+				ok = false
+			}
+		}
+		match Decode(.Utf16Le, utf16.AsSlice(), .Strict) {
+			.Ok(v) => {
+				if v != text {
+					ok = false
+				}
+			}
+			.Err(_) => {
+				ok = false
+			}
+		}
+		match NormalizeNfc("ậÅ가") {
+			.Ok(v) => {
+				if v != "ậÅ가" {
+					ok = false
+				}
+			}
+			.Err(_) => {
+				ok = false
+			}
+		}
+		match NormalizeNfd("ậ") {
+			.Ok(v) => {
+				if v != "ậ" {
+					ok = false
+				}
+			}
+			.Err(_) => {
+				ok = false
+			}
+		}
+		match Decode(.Ascii, HexBytes("80").AsSlice(), .Replace) {
+			.Ok(v) => {
+				if v != "�" {
+					ok = false
+				}
+			}
+			.Err(_) => {
+				ok = false
+			}
+		}
+		if seed % 7 as U64 == i as U64 % 7 as U64 && i % 13 == 0 {
+			let extra = EncodeOkNoT(text)
+			if extra.Len() == 0 {
+				ok = false
+			}
+		}
+		i += 1
+	}
+	ok
+}
+
+fun EncodeOkNoT(text: String) -> List[U8] {
+	match Encode(.Gb18030, text, .Strict) {
+		.Ok(v) => v
+		.Err(_) => {
+			let empty: List[U8] = []
+			empty
+		}
+	}
+}
+
+@Test
+fun TestConcurrentCodecRace(t: ^testing.Test) {
+	let tasks: List[Task[Bool]] = []
+	var w: I64 = 0
+	for w < 4 {
+		let seed = 0xC0FFEE as U64 + w as U64
+		tasks.Push(spawn RaceWorker(seed, 220))
+		w += 1
+	}
+	var allOk = true
+	for task in tasks {
+		if !task.Join() {
+			allOk = false
+		}
+	}
+	t.Assert(allOk, "4 concurrent codec workers completed with exact outputs")
+}
