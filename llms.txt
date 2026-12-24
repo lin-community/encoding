@@ -1,0 +1,42 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src`
+Pure-Lin character set transcoding and Unicode NFC/NFD normalization.
+- `pub fun Decode(charset: Charset, data: Slice[U8], mode: ErrorMode) -> Result[String,EncodingError]` — Decodes bytes in `charset` to a UTF-8 `String` using default limits.
+- `pub fun DecodeWithLimits(charset: Charset, data: Slice[U8], mode: ErrorMode, limits: EncodingLimits) -> Result[String,EncodingError]` — Decodes bytes in `charset` to a UTF-8 `String` with explicit limits.
+- `pub fun DecodeInto(charset: Charset, data: Slice[U8], mode: ErrorMode, var dst: List[U8]) -> Result[I64,EncodingError]` — Decodes bytes in `charset`, appending UTF-8 bytes to `dst` and returning bytes appended.
+- `pub fun DecodeIntoWithLimits(charset: Charset, data: Slice[U8], mode: ErrorMode, dst: List[U8], limits: EncodingLimits) -> Result[I64,EncodingError]` — Decodes bytes in `charset` into `dst` with explicit limits.
+- `pub fun Encode(charset: Charset, text: String, mode: ErrorMode) -> Result[List[U8],EncodingError]` — Encodes UTF-8 `text` into `charset` bytes using default limits.
+- `pub fun EncodeWithLimits(charset: Charset, text: String, mode: ErrorMode, limits: EncodingLimits) -> Result[List[U8],EncodingError]` — Encodes UTF-8 `text` into `charset` bytes with explicit limits.
+- `pub fun EncodeInto(charset: Charset, text: String, mode: ErrorMode, var dst: List[U8]) -> Result[I64,EncodingError]` — Encodes UTF-8 `text` into `charset`, appending bytes to `dst` and returning bytes appended.
+- `pub fun EncodeIntoWithLimits(charset: Charset, text: String, mode: ErrorMode, dst: List[U8], limits: EncodingLimits) -> Result[I64,EncodingError]` — Encodes UTF-8 `text` into `charset` into `dst` with explicit limits.
+- `pub enum Charset { Ascii Latin1 Windows1252 Utf16Le Utf16Be Gbk Gb18030 }` — Supported character sets for byte <-> UTF-8 transcoding.
+- `pub enum ErrorMode { Strict Replace }` — Error handling policy used by decoders and encoders.
+- `pub enum EncodingErrorKind { InvalidSequence UnmappableChar TruncatedSequence LimitExceeded }` — Classification of encoding/decoding/normalization failures.
+- `pub fun EncodingErrorKind.ToString(self) -> String` — Returns the canonical human-readable name of this error kind.
+- `pub struct EncodingError { pub kind: EncodingErrorKind pub message: String }` — Structured error carrying a matchable `kind` and a human-readable `message`.
+- `pub fun EncodingError.New(kind: EncodingErrorKind, message: String) -> EncodingError` — Creates an error with `kind` and `message`.
+- `pub fun EncodingError.InvalidSequence(message: String) -> EncodingError` — Creates an `.InvalidSequence` error.
+- `pub fun EncodingError.UnmappableChar(message: String) -> EncodingError` — Creates an `.UnmappableChar` error.
+- `pub fun EncodingError.TruncatedSequence(message: String) -> EncodingError` — Creates a `.TruncatedSequence` error.
+- `pub fun EncodingError.LimitExceeded(message: String) -> EncodingError` — Creates a `.LimitExceeded` error.
+- `pub fun EncodingError.ToString(self) -> String` — Formats this error as `message`, or as the kind name when `message` is empty.
+- `pub struct EncodingLimits { pub maxInputBytes: I64 pub maxOutputBytes: I64 }` — Resource budgets enforced by encoding and normalization entry points.
+- `pub fun EncodingLimits.Default() -> EncodingLimits` — Returns the default byte budgets (64 MiB input / 128 MiB output).
+- `pub fun NormalizeNfd(text: String) -> Result[String,EncodingError]` — Normalizes `text` to Unicode Normalization Form D (canonical decomposition).
+- `pub fun NormalizeNfc(text: String) -> Result[String,EncodingError]` — Normalizes `text` to Unicode Normalization Form C (canonical composition).
+- `pub fun DetectUtf16Bom(data: Slice[U8]) -> Option[Charset]` — Detects a UTF-16 byte-order mark at the start of `data`.
+
