@@ -32,26 +32,38 @@ fun GbkValidAt(pos: I64) -> Bool {
 	bit != 0 as U64
 }
 
+/// Looks up a Unicode BMP scalar in the sorted two-byte encode table using a pinned raw pointer.
+@NoGC
+fun GbLookup2Ptr(tbl: *U32, tblLen: I64, cp: I64) -> I64 {
+	// SAFETY: caller pins tbl with tblLen readable U32 entries; binary search keeps mid in 0..tblLen.
+	unsafe {
+		var lo: I64 = 0
+		var hi: I64 = tblLen - 1
+		for lo <= hi {
+			let mid = (lo + hi) >> 1
+			let v = tbl[mid] as U64
+			let mcp = (v >> (16 as U64)) as I64
+			if mcp == cp {
+				return (v & (0xFFFF as U64)) as I64
+			}
+			if mcp < cp {
+				lo = mid + 1
+			} else {
+				hi = mid - 1
+			}
+		}
+	}
+	-1
+}
+
 /// Looks up a Unicode BMP scalar in the sorted two-byte encode table.
 /// Returns `(lead << 8) | trail`, or `-1` when unmapped.
 @NoGC
 fun GbLookup2(cp: I64) -> I64 {
-	var lo: I64 = 0
-	var hi: I64 = GB_ENCODE.Len() - 1
-	for lo <= hi {
-		let mid = (lo + hi) / 2
-		let v = GB_ENCODE[mid] as U64
-		let mcp = (v >> (16 as U64)) as I64
-		if mcp == cp {
-			return (v & (0xFFFF as U64)) as I64
-		}
-		if mcp < cp {
-			lo = mid + 1
-		} else {
-			hi = mid - 1
-		}
+	fixed (GB_ENCODE) {
+		// SAFETY: GB_ENCODE is pinned by fixed for the call duration.
+		unsafe GbLookup2Ptr(GB_ENCODE.AsPtr(), GB_ENCODE.Len(), cp)
 	}
-	-1
 }
 
 /// Maps a non-two-byte Unicode scalar to its GB18030 four-byte pointer, or `-1`.
@@ -295,23 +307,36 @@ fun DecodeGbImpl(data: Slice[U8], isGbk: Bool, mode: ErrorMode, dst: List[U8], m
 			continue
 		}
 		let pos = GbPosition(b, b2)
-		if isGbk && !GbkValidAt(pos) {
-			match mode {
-				.Strict => {
-					return .Err(EncodingError.InvalidSequence("gbk: unmapped two-byte sequence 0x" + b.ToString()))
-				}
-				.Replace => {
-					if written + 3 > maxOut {
-						return .Err(EncodingError.LimitExceeded("gbk decode output limit exceeded"))
-					}
-					AppendFffd(dst)
-					written += 3
-					i += 2
-				}
-			}
-			continue
+		var cp: I64 = 0
+		if pos < 0 || pos >= 23940 {
+			return .Err(EncodingError.InvalidSequence("gb: invalid table position"))
 		}
-		let cp = GB_DECODE[pos] as I64
+		fixed (GB_DECODE, GBK_VALID_BITS) {
+			// SAFETY: GB_DECODE (23940 entries) and GBK_VALID_BITS (749 entries) are pinned;
+			// pos is strictly validated in 0..23940 so pos >> 5 is in 0..748.
+			unsafe {
+				if isGbk {
+					let w = GBK_VALID_BITS.AsPtr()[pos >> 5] as U64
+					if ((w >> ((pos & 31) as U64)) & (1 as U64)) == 0 as U64 {
+						match mode {
+							.Strict => {
+								return .Err(EncodingError.InvalidSequence("gbk: unmapped two-byte sequence 0x" + b.ToString()))
+							}
+							.Replace => {
+								if written + 3 > maxOut {
+									return .Err(EncodingError.LimitExceeded("gbk decode output limit exceeded"))
+								}
+								AppendFffd(dst)
+								written += 3
+								i += 2
+							}
+						}
+						continue
+					}
+				}
+				cp = GB_DECODE.AsPtr()[pos] as I64
+			}
+		}
 		let need = Utf8Len(cp)
 		if written + need > maxOut {
 			return .Err(EncodingError.LimitExceeded("gb decode output limit exceeded"))
