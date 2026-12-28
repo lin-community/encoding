@@ -6,8 +6,12 @@ const GB_TRAIL_COUNT: I64 = 190
 /// Maps a trail byte (`0x40..0x7E`, `0x80..0xFE`) to `0..189`, or `-1`.
 @NoGC
 fun GbTrailIndex(trail: I64) -> I64 {
-	if trail >= 0x40 && trail <= 0x7E { return trail - 0x40 }
-	if trail >= 0x80 && trail <= 0xFE { return trail - 0x41 }
+	if trail >= 0x40 && trail <= 0x7E {
+		return trail - 0x40
+	}
+	if trail >= 0x80 && trail <= 0xFE {
+		return trail - 0x41
+	}
 	-1
 }
 
@@ -20,9 +24,11 @@ fun GbPosition(lead: I64, trail: I64) -> I64 {
 /// Returns `true` if the flat position is a defined GBK (not GB18030-only) mapping.
 @NoGC
 fun GbkValidAt(pos: I64) -> Bool {
-	if pos < 0 || pos >= 23940 { return false }
+	if pos < 0 || pos >= 23940 {
+		return false
+	}
 	let w = GBK_VALID_BITS[pos >> 5] as U64
-	let bit = w >> (pos & 31) as U64 & 1 as U64
+	let bit = (w >> ((pos & 31) as U64)) & (1 as U64)
 	bit != 0 as U64
 }
 
@@ -35,8 +41,10 @@ fun GbLookup2(cp: I64) -> I64 {
 	for lo <= hi {
 		let mid = (lo + hi) / 2
 		let v = GB_ENCODE[mid] as U64
-		let mcp = (v >> 16 as U64) as I64
-		if mcp == cp { return (v & 0xFFFF as U64) as I64 }
+		let mcp = (v >> (16 as U64)) as I64
+		if mcp == cp {
+			return (v & (0xFFFF as U64)) as I64
+		}
 		if mcp < cp {
 			lo = mid + 1
 		} else {
@@ -62,17 +70,23 @@ fun GbEncode4Ptr(cp: I64) -> I64 {
 			hi = mid - 1
 		}
 	}
-	if found < 0 { return -1 }
+	if found < 0 {
+		return -1
+	}
 	let startCp = GBX_RANGE_START_CP[found] as I64
 	let endCp = GBX_RANGE_END_CP[found] as I64
-	if cp < startCp || cp > endCp { return -1 }
+	if cp < startCp || cp > endCp {
+		return -1
+	}
 	GBX_RANGE_START_PTR[found] as I64 + (cp - startCp)
 }
 
 /// Maps a GB18030 four-byte pointer back to a Unicode scalar, or `-1` if out of range.
 @NoGC
 fun GbDecode4Ptr(ptr: I64) -> I64 {
-	if ptr < 0 { return -1 }
+	if ptr < 0 {
+		return -1
+	}
 	var lo: I64 = 0
 	var hi: I64 = GBX_RANGE_START_PTR.Len() - 1
 	var found: I64 = -1
@@ -86,13 +100,17 @@ fun GbDecode4Ptr(ptr: I64) -> I64 {
 			hi = mid - 1
 		}
 	}
-	if found < 0 { return -1 }
+	if found < 0 {
+		return -1
+	}
 	let startCp = GBX_RANGE_START_CP[found] as I64
 	let endCp = GBX_RANGE_END_CP[found] as I64
 	let startPtr = GBX_RANGE_START_PTR[found] as I64
 	let span = endCp - startCp
 	let off = ptr - startPtr
-	if off < 0 || off > span { return -1 }
+	if off < 0 || off > span {
+		return -1
+	}
 	startCp + off
 }
 
@@ -341,7 +359,7 @@ fun EncodeGbImpl(text: String, isGbk: Bool, mode: ErrorMode, dst: List[U8], maxO
 		}
 		let packed = GbLookup2(cp)
 		if packed >= 0 {
-			let lead = packed >> 8 & 0xFF
+			let lead = (packed >> 8) & 0xFF
 			let trail = packed & 0xFF
 			var allowed = true
 			if isGbk && !GbkValidAt(GbPosition(lead, trail)) {

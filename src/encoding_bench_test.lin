@@ -5,26 +5,26 @@ import std.testing
 fun BenchEncode(charset: Charset, text: String) -> List[U8] {
 	match Encode(charset, text, .Strict) {
 		.Ok(v) => v
-		.Err(e) => {
-			panic ("bench encode failed: " + e.ToString())
-			let empty: List[U8] = []
-			empty
-		}
+		.Err(e) => panic ("bench encode failed: " + e.ToString())
 	}
 }
 
 fun BenchDecode(charset: Charset, data: List[U8]) -> String {
 	match Decode(charset, data.AsSlice(), .Strict) {
 		.Ok(v) => v
-		.Err(e) => {
-			panic ("bench decode failed: " + e.ToString())
-			""
-		}
+		.Err(e) => panic ("bench decode failed: " + e.ToString())
 	}
 }
 
 fun BenchText(sampleIdx: I64, targetBytes: I64) -> String {
-	let phrases: Slice[String] = ["中文测试记录: 你好世界，汉字编码往返验证 ABC123。\n", "社区包性能基线: 字符集转码与Unicode规范化测试文本 2026。\n", "混合内容 中英排布: The quick brown fox jumps over 1234567890. 汉字。\n", "第二组多样性样本: 编码表查找、UTF-8 发射与缓冲区复用验证。\n", "多行记录\tTab分隔\t全角标点，。！？与ASCII标点,.!?混合。\n", "压力基线样本: 每一轮迭代都处理不同片段，避免固定输入特判。\n"]
+	let phrases: Slice[String] = [
+		"中文测试记录: 你好世界，汉字编码往返验证 ABC123。\n",
+		"社区包性能基线: 字符集转码与Unicode规范化测试文本 2026。\n",
+		"混合内容 中英排布: The quick brown fox jumps over 1234567890. 汉字。\n",
+		"第二组多样性样本: 编码表查找、UTF-8 发射与缓冲区复用验证。\n",
+		"多行记录\tTab分隔\t全角标点，。！？与ASCII标点,.!?混合。\n",
+		"压力基线样本: 每一轮迭代都处理不同片段，避免固定输入特判。\n",
+	]
 	let sb = StringBuilder.New()
 	var i: I64 = 0
 	for sb.Len() < targetBytes {
@@ -35,7 +35,10 @@ fun BenchText(sampleIdx: I64, targetBytes: I64) -> String {
 }
 
 fun BenchNormalizedText(sampleIdx: I64, targetBytes: I64) -> String {
-	let phrases: Slice[String] = ["ậẹ́ÅộÅ각가", "ẹ́ậậ𝅗ཱི𝅥ΩΩ", "각가각ÅÅ̈́̈́", "ᾧᾂÅÅÀ̀𝅗𝅥"]
+	let phrases: Slice[String] = [
+		"ậẹ́ÅộÅ각가", "ẹ́ậậ𝅗ཱི𝅥ΩΩ",
+		"각가각ÅÅ̈́̈́", "ᾧᾂÅÅÀ̀𝅗𝅥",
+	]
 	let sb = StringBuilder.New()
 	var i: I64 = 0
 	for sb.Len() < targetBytes {
@@ -57,12 +60,12 @@ fun BenchGbkToUtf8_64KB(b: ^testing.Bench) {
 	}
 	b.SetBytes(65536)
 	let counter: List[I64] = [0]
-	b.Iter(() => {
+	b.Iter { =>
 		let idx = counter[0] % samples.Len()
 		let out = BenchDecode(.Gbk, samples[idx])
 		b.Keep(out)
 		counter.Set(0, counter[0] + 1)
-	})
+	}
 	b.Keep(counter[0])
 }
 
@@ -76,12 +79,12 @@ fun BenchUtf8ToGbk_64KB(b: ^testing.Bench) {
 	}
 	b.SetBytes(65536)
 	let counter: List[I64] = [0]
-	b.Iter(() => {
+	b.Iter { =>
 		let idx = counter[0] % samples.Len()
 		let out = BenchEncode(.Gbk, samples[idx])
 		b.Keep(out)
 		counter.Set(0, counter[0] + 1)
-	})
+	}
 	b.Keep(counter[0])
 }
 
@@ -96,12 +99,12 @@ fun BenchUtf16LeToUtf8_64KB(b: ^testing.Bench) {
 	}
 	b.SetBytes(65536)
 	let counter: List[I64] = [0]
-	b.Iter(() => {
+	b.Iter { =>
 		let idx = counter[0] % samples.Len()
 		let out = BenchDecode(.Utf16Le, samples[idx])
 		b.Keep(out)
 		counter.Set(0, counter[0] + 1)
-	})
+	}
 	b.Keep(counter[0])
 }
 
@@ -115,18 +118,15 @@ fun BenchNormalizeNfc_16KB(b: ^testing.Bench) {
 	}
 	b.SetBytes(16384)
 	let counter: List[I64] = [0]
-	b.Iter(() => {
+	b.Iter { =>
 		let idx = counter[0] % samples.Len()
 		let out = match NormalizeNfc(samples[idx]) {
 			.Ok(v) => v
-			.Err(e) => {
-				panic ("bench normalize failed: " + e.ToString())
-				""
-			}
+			.Err(e) => panic ("bench normalize failed: " + e.ToString())
 		}
 		b.Keep(out)
 		counter.Set(0, counter[0] + 1)
-	})
+	}
 	b.Keep(counter[0])
 }
 
@@ -140,18 +140,15 @@ fun BenchNormalizeNfd_16KB(b: ^testing.Bench) {
 	}
 	b.SetBytes(16384)
 	let counter: List[I64] = [0]
-	b.Iter(() => {
+	b.Iter { =>
 		let idx = counter[0] % samples.Len()
 		let out = match NormalizeNfd(samples[idx]) {
 			.Ok(v) => v
-			.Err(e) => {
-				panic ("bench normalize failed: " + e.ToString())
-				""
-			}
+			.Err(e) => panic ("bench normalize failed: " + e.ToString())
 		}
 		b.Keep(out)
 		counter.Set(0, counter[0] + 1)
-	})
+	}
 	b.Keep(counter[0])
 }
 
@@ -177,11 +174,11 @@ fun BenchGb18030FourByteDecode_64KB(b: ^testing.Bench) {
 	}
 	b.SetBytes(65536)
 	let counter: List[I64] = [0]
-	b.Iter(() => {
+	b.Iter { =>
 		let idx = counter[0] % samples.Len()
 		let out = BenchDecode(.Gb18030, samples[idx])
 		b.Keep(out)
 		counter.Set(0, counter[0] + 1)
-	})
+	}
 	b.Keep(counter[0])
 }

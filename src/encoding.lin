@@ -29,14 +29,14 @@ fun DecodeCapHint(charset: Charset, inputLen: I64, maxOut: I64) -> I64 {
 			mult = 2
 		}
 	}
-	if maxOut <= 0 || inputLen < 0 { return 0 }
-	if inputLen > (maxOut - 16) / mult { return maxOut }
-	let want = inputLen * mult + 16
-	if want > maxOut {
-		maxOut
-	} else {
-		want
+	if maxOut <= 0 || inputLen < 0 {
+		return 0
 	}
+	if inputLen > (maxOut - 16) / mult {
+		return maxOut
+	}
+	let want = inputLen * mult + 16
+	if want > maxOut { maxOut } else { want }
 }
 
 /// Hints output capacity for encoder results without over-allocating past `maxOut`.
@@ -65,14 +65,14 @@ fun EncodeCapHint(charset: Charset, inputLen: I64, maxOut: I64) -> I64 {
 			mult = 2
 		}
 	}
-	if maxOut <= 0 || inputLen < 0 { return 0 }
-	if inputLen > (maxOut - 16) / mult { return maxOut }
-	let want = inputLen * mult + 16
-	if want > maxOut {
-		maxOut
-	} else {
-		want
+	if maxOut <= 0 || inputLen < 0 {
+		return 0
 	}
+	if inputLen > (maxOut - 16) / mult {
+		return maxOut
+	}
+	let want = inputLen * mult + 16
+	if want > maxOut { maxOut } else { want }
 }
 
 /// Decodes bytes in `charset` to a UTF-8 `String` using default limits.
@@ -81,7 +81,12 @@ pub fun Decode(charset: Charset, data: Slice[U8], mode: ErrorMode) -> String ! E
 }
 
 /// Decodes bytes in `charset` to a UTF-8 `String` with explicit limits.
-pub fun DecodeWithLimits(charset: Charset, data: Slice[U8], mode: ErrorMode, limits: EncodingLimits) -> String ! EncodingError {
+pub fun DecodeWithLimits(
+	charset: Charset,
+	data: Slice[U8],
+	mode: ErrorMode,
+	limits: EncodingLimits,
+) -> String ! EncodingError {
 	let out = List[U8].WithCapacity(DecodeCapHint(charset, data.Len(), limits.maxOutputBytes))
 	match DecodeIntoWithLimits(charset, data, mode, out, limits) {
 		.Ok(_) => .Ok(String.FromBytes(out))
@@ -95,7 +100,13 @@ pub fun DecodeInto(charset: Charset, data: Slice[U8], mode: ErrorMode, var dst: 
 }
 
 /// Decodes bytes in `charset` into `dst` with explicit limits.
-pub fun DecodeIntoWithLimits(charset: Charset, data: Slice[U8], mode: ErrorMode, dst: List[U8], limits: EncodingLimits) -> I64 ! EncodingError {
+pub fun DecodeIntoWithLimits(
+	charset: Charset,
+	data: Slice[U8],
+	mode: ErrorMode,
+	dst: List[U8],
+	limits: EncodingLimits,
+) -> I64 ! EncodingError {
 	if limits.maxInputBytes < 0 || limits.maxOutputBytes < 0 {
 		return .Err(EncodingError.LimitExceeded("encoding: negative limit"))
 	}
@@ -119,7 +130,12 @@ pub fun Encode(charset: Charset, text: String, mode: ErrorMode) -> List[U8] ! En
 }
 
 /// Encodes UTF-8 `text` into `charset` bytes with explicit limits.
-pub fun EncodeWithLimits(charset: Charset, text: String, mode: ErrorMode, limits: EncodingLimits) -> List[U8] ! EncodingError {
+pub fun EncodeWithLimits(
+	charset: Charset,
+	text: String,
+	mode: ErrorMode,
+	limits: EncodingLimits,
+) -> List[U8] ! EncodingError {
 	let out = List[U8].WithCapacity(EncodeCapHint(charset, text.Len(), limits.maxOutputBytes))
 	match EncodeIntoWithLimits(charset, text, mode, out, limits) {
 		.Ok(_) => .Ok(out)
@@ -133,7 +149,13 @@ pub fun EncodeInto(charset: Charset, text: String, mode: ErrorMode, var dst: Lis
 }
 
 /// Encodes UTF-8 `text` into `charset` into `dst` with explicit limits.
-pub fun EncodeIntoWithLimits(charset: Charset, text: String, mode: ErrorMode, dst: List[U8], limits: EncodingLimits) -> I64 ! EncodingError {
+pub fun EncodeIntoWithLimits(
+	charset: Charset,
+	text: String,
+	mode: ErrorMode,
+	dst: List[U8],
+	limits: EncodingLimits,
+) -> I64 ! EncodingError {
 	if limits.maxInputBytes < 0 || limits.maxOutputBytes < 0 {
 		return .Err(EncodingError.LimitExceeded("encoding: negative limit"))
 	}

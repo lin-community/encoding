@@ -2,11 +2,17 @@
 
 /// Detects a UTF-16 byte-order mark at the start of `data`.
 pub fun DetectUtf16Bom(data: Slice[U8]) -> ?Charset {
-	if data.Len() < 2 { return .None }
+	if data.Len() < 2 {
+		return .None
+	}
 	let b0 = data[0]
 	let b1 = data[1]
-	if b0 == 0xFF as U8 && b1 == 0xFE as U8 { return .Some(.Utf16Le) }
-	if b0 == 0xFE as U8 && b1 == 0xFF as U8 { return .Some(.Utf16Be) }
+	if b0 == 0xFF as U8 && b1 == 0xFE as U8 {
+		return .Some(.Utf16Le)
+	}
+	if b0 == 0xFE as U8 && b1 == 0xFF as U8 {
+		return .Some(.Utf16Be)
+	}
 	.None
 }
 
@@ -14,20 +20,20 @@ pub fun DetectUtf16Bom(data: Slice[U8]) -> ?Charset {
 @NoGC
 fun ReadUnit(data: Slice[U8], i: I64, bigEndian: Bool) -> I64 {
 	if bigEndian {
-		data[i] as I64 << 8 | data[i + 1] as I64
+		((data[i] as I64) << 8) | (data[i + 1] as I64)
 	} else {
-		data[i + 1] as I64 << 8 | data[i] as I64
+		((data[i + 1] as I64) << 8) | (data[i] as I64)
 	}
 }
 
 /// Appends one UTF-16 code unit to `dst`.
 fun PushUnit(dst: List[U8], u: I64, bigEndian: Bool) {
 	if bigEndian {
-		dst.Push((u >> 8 & 0xFF) as U8)
+		dst.Push(((u >> 8) & 0xFF) as U8)
 		dst.Push((u & 0xFF) as U8)
 	} else {
 		dst.Push((u & 0xFF) as U8)
-		dst.Push((u >> 8 & 0xFF) as U8)
+		dst.Push(((u >> 8) & 0xFF) as U8)
 	}
 }
 
@@ -112,7 +118,7 @@ fun DecodeUtf16(data: Slice[U8], bigEndian: Bool, mode: ErrorMode, dst: List[U8]
 				}
 				continue
 			}
-			let cp = 0x10000 + (u - 0xD800 << 10) + (lo - 0xDC00)
+			let cp = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00)
 			if written + 4 > maxOut {
 				return .Err(EncodingError.LimitExceeded("utf16 decode output limit exceeded"))
 			}

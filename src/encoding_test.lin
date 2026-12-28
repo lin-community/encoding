@@ -4,9 +4,15 @@ import std.testing
 import std.time
 
 fun HexDigit(b: U8) -> I64 {
-	if b >= b'0' && b <= b'9' { return (b - b'0') as I64 }
-	if b >= b'a' && b <= b'f' { return (b - b'a') as I64 + 10 }
-	if b >= b'A' && b <= b'F' { return (b - b'A') as I64 + 10 }
+	if b >= b'0' && b <= b'9' {
+		return (b - b'0') as I64
+	}
+	if b >= b'a' && b <= b'f' {
+		return (b - b'a') as I64 + 10
+	}
+	if b >= b'A' && b <= b'F' {
+		return (b - b'A') as I64 + 10
+	}
 	0
 }
 
@@ -17,7 +23,7 @@ fun HexBytes(hex: String) -> List[U8] {
 	for i + 1 < n {
 		let hi = HexDigit(hex.ByteAt(i))
 		let lo = HexDigit(hex.ByteAt(i + 1))
-		out.Push((hi << 4 | lo) as U8)
+		out.Push(((hi << 4) | lo) as U8)
 		i += 2
 	}
 	out
@@ -61,22 +67,44 @@ fun EncodeOk(t: ^testing.Test, charset: Charset, text: String, mode: ErrorMode, 
 	}
 }
 
-fun ExpectDecodeErr(t: ^testing.Test, charset: Charset, bytes: List[U8], mode: ErrorMode, kind: EncodingErrorKind, label: String) {
+fun ExpectDecodeErr(
+	t: ^testing.Test,
+	charset: Charset,
+	bytes: List[U8],
+	mode: ErrorMode,
+	kind: EncodingErrorKind,
+	label: String,
+) {
 	match Decode(charset, bytes.AsSlice(), mode) {
 		.Ok(v) => t.Fail(label + ": expected " + kind.ToString() + ", got length " + v.Len().ToString())
 		.Err(e) => t.Equal(e.kind.ToString(), kind.ToString(), label)
 	}
 }
 
-fun ExpectEncodeErr(t: ^testing.Test, charset: Charset, text: String, mode: ErrorMode, kind: EncodingErrorKind, label: String) {
+fun ExpectEncodeErr(
+	t: ^testing.Test,
+	charset: Charset,
+	text: String,
+	mode: ErrorMode,
+	kind: EncodingErrorKind,
+	label: String,
+) {
 	match Encode(charset, text, mode) {
 		.Ok(v) => t.Fail(label + ": expected " + kind.ToString() + ", got " + v.Len().ToString() + " bytes")
 		.Err(e) => t.Equal(e.kind.ToString(), kind.ToString(), label)
 	}
 }
 
-fun ExpectDecodeIntoErr(t: ^testing.Test, charset: Charset, bytes: List[U8], mode: ErrorMode, limits: EncodingLimits, kind: EncodingErrorKind, label: String) {
-	var dst: List[U8] = []
+fun ExpectDecodeIntoErr(
+	t: ^testing.Test,
+	charset: Charset,
+	bytes: List[U8],
+	mode: ErrorMode,
+	limits: EncodingLimits,
+	kind: EncodingErrorKind,
+	label: String,
+) {
+	let dst: List[U8] = []
 	match DecodeIntoWithLimits(charset, bytes.AsSlice(), mode, dst, limits) {
 		.Ok(n) => t.Fail(label + ": expected " + kind.ToString() + ", got " + n.ToString() + " bytes")
 		.Err(e) => t.Equal(e.kind.ToString(), kind.ToString(), label)
@@ -289,7 +317,9 @@ fun TestGbkGoldenAndAllMappingsRoundTrip(t: ^testing.Test) {
 
 @Test
 fun TestGb18030FourByteAndSpecialVectors(t: ^testing.Test) {
-	let vectors: Slice[String] = ["81308130", "81308436", "90308130", "9439fc36", "e3329a35", "a2e3", "a8bc"]
+	let vectors: Slice[String] = [
+		"81308130", "81308436", "90308130", "9439fc36", "e3329a35", "a2e3", "a8bc",
+	]
 	let texts: Slice[String] = ["", "¥", "𐀀", "😀", "􏿿", "€", ""]
 	var i: I64 = 0
 	for i < vectors.Len() {
@@ -312,9 +342,24 @@ fun TestGb18030FourByteAndSpecialVectors(t: ^testing.Test) {
 
 @Test
 fun TestNormalizeOfficialAndUnicodeVectors(t: ^testing.Test) {
-	let inputs: Slice[String] = ["Å", "Å", "é", "ạ", "ậ", "ậ", "ậ", "가", "힣", "각", "𝅗𝅥", "𝅗𝅥", "ཱི", "ཱི", "̈́", "̈́", "ẹ́", "ẹ́", "ᾂ", "ᾧ", "ﬃ", "ｆｆｉ", "Ω", "Ω", "À̀", "à", "각", "각", "กำ", "กํา", "𝅗𝅥", "𝅗𝅥", "𪘀", "𪘀"]
-	let expectedNfd: Slice[String] = ["Å", "Å", "é", "ạ", "ậ", "ậ", "ậ", "가", "힣", "각", "𝅗𝅥", "𝅗𝅥", "ཱི", "ཱི", "̈́", "̈́", "ẹ́", "ẹ́", "ᾂ", "ᾧ", "ﬃ", "ｆｆｉ", "Ω", "Ω", "À̀", "à", "각", "각", "กำ", "กํา", "𝅗𝅥", "𝅗𝅥", "𪘀", "𪘀"]
-	let expectedNfc: Slice[String] = ["Å", "Å", "é", "ạ", "ậ", "ậ", "ậ", "가", "힣", "각", "𝅗𝅥", "𝅗𝅥", "ཱི", "ཱི", "̈́", "̈́", "ẹ́", "ẹ́", "ᾂ", "ᾧ", "ﬃ", "ｆｆｉ", "Ω", "Ω", "À̀", "à", "각", "각", "กำ", "กํา", "𝅗𝅥", "𝅗𝅥", "𪘀", "𪘀"]
+	let inputs: Slice[String] = [
+		"Å", "Å", "é", "ạ", "ậ", "ậ", "ậ", "가", "힣", "각", "𝅗𝅥",
+		"𝅗𝅥", "ཱི", "ཱི", "̈́", "̈́", "ẹ́", "ẹ́", "ᾂ", "ᾧ", "ﬃ",
+		"ｆｆｉ", "Ω", "Ω", "À̀", "à", "각", "각", "กำ", "กํา", "𝅗𝅥",
+		"𝅗𝅥", "𪘀", "𪘀",
+	]
+	let expectedNfd: Slice[String] = [
+		"Å", "Å", "é", "ạ", "ậ", "ậ", "ậ", "가", "힣", "각",
+		"𝅗𝅥", "𝅗𝅥", "ཱི", "ཱི", "̈́", "̈́", "ẹ́", "ẹ́", "ᾂ",
+		"ᾧ", "ﬃ", "ｆｆｉ", "Ω", "Ω", "À̀", "à", "각", "각",
+		"กำ", "กํา", "𝅗𝅥", "𝅗𝅥", "𪘀", "𪘀",
+	]
+	let expectedNfc: Slice[String] = [
+		"Å", "Å", "é", "ạ", "ậ", "ậ", "ậ", "가", "힣", "각", "𝅗𝅥", "𝅗𝅥",
+		"ཱི", "ཱི", "̈́", "̈́", "ẹ́", "ẹ́", "ᾂ", "ᾧ", "ﬃ", "ｆｆｉ",
+		"Ω", "Ω", "À̀", "à", "각", "각", "กำ", "กํา", "𝅗𝅥", "𝅗𝅥",
+		"𪘀", "𪘀",
+	]
 	var i: I64 = 0
 	for i < inputs.Len() {
 		let src = inputs[i]
@@ -443,7 +488,11 @@ fun TestAdversarialInvalidSequencesAndReplace(t: ^testing.Test) {
 	}
 	match NormalizeNfc(truncText) {
 		.Ok(_) => t.Fail("normalize truncated utf8 must fail")
-		.Err(e) => t.Equal(e.kind.ToString(), EncodingErrorKind.TruncatedSequence.ToString(), "normalize truncated utf8")
+		.Err(e) => t.Equal(
+			e.kind.ToString(),
+			EncodingErrorKind.TruncatedSequence.ToString(),
+			"normalize truncated utf8",
+		)
 	}
 }
 
@@ -498,7 +547,11 @@ fun TestLimitsBoundaryAndIntoReuse(t: ^testing.Test) {
 	}
 	match EncodeWithLimits(.Gbk, "中", .Strict, out1) {
 		.Ok(_) => t.Fail("gbk encode output limit-1 must fail")
-		.Err(e) => t.Equal(e.kind.ToString(), EncodingErrorKind.LimitExceeded.ToString(), "gbk encode maxOutput limit-1")
+		.Err(e) => t.Equal(
+			e.kind.ToString(),
+			EncodingErrorKind.LimitExceeded.ToString(),
+			"gbk encode maxOutput limit-1",
+		)
 	}
 	let outFffd3 = EncodingLimits{ maxInputBytes: 100; maxOutputBytes: 3 }
 	let outFffd2 = EncodingLimits{ maxInputBytes: 100; maxOutputBytes: 2 }
@@ -552,7 +605,10 @@ fun TestScalingLinearGbkEncodeDecode(t: ^testing.Test) {
 	let dtLargeEnc = time.NowNanos() - t1
 	t.Assert(smallEnc.Len() > 0 && largeEnc.Len() > 0, "encode outputs non-empty")
 	if dtSmallEnc > 100000 {
-		t.Assert(dtLargeEnc <= dtSmallEnc * 20, "GBK encode t(10N)/t(N) <= 20 (small=" + dtSmallEnc.ToString() + " large=" + dtLargeEnc.ToString() + ")")
+		t.Assert(
+			dtLargeEnc <= dtSmallEnc * 20,
+			"GBK encode t(10N)/t(N) <= 20 (small=" + dtSmallEnc.ToString() + " large=" + dtLargeEnc.ToString() + ")",
+		)
 	}
 	// Decode timing: same linearity bound.
 	let t2 = time.NowNanos()
@@ -562,7 +618,10 @@ fun TestScalingLinearGbkEncodeDecode(t: ^testing.Test) {
 	let largeDec = DecodeOk(t, .Gbk, largeEnc, .Strict, "time large decode")
 	let dtLargeDec = time.NowNanos() - t3
 	if dtSmallDec > 100000 {
-		t.Assert(dtLargeDec <= dtSmallDec * 20, "GBK decode t(10N)/t(N) <= 20 (small=" + dtSmallDec.ToString() + " large=" + dtLargeDec.ToString() + ")")
+		t.Assert(
+			dtLargeDec <= dtSmallDec * 20,
+			"GBK decode t(10N)/t(N) <= 20 (small=" + dtSmallDec.ToString() + " large=" + dtLargeDec.ToString() + ")",
+		)
 	}
 	// Verify large decode actually preserved content length.
 	t.Assert(largeDec.Len() == largeText.Len(), "large decode length matches input")
@@ -610,17 +669,28 @@ fun TestLargeMixedGb18030AndNfcNfdIdempotence(t: ^testing.Test) {
 fun TestDifferentialDeterministicRoundTrips(t: ^testing.Test) {
 	// Deterministic pseudo-random 200-step mixed differential across every batch of charsets.
 	var state: U64 = 0x9E3779B97F4A7C15 as U64
-	let samples: Slice[String] = ["", "A", "z", "0", "é", "ÿ", "€", "™", "，", "！", "中文测试", "你好世界", "汉字", "😀", "𠀀", "􏿿", "ậ", "각", "mixed 中英 123 !@#", "line\nfeed\ttab"]
+	let samples: Slice[String] = [
+		"", "A", "z", "0", "é", "ÿ", "€", "™", "，", "！", "中文测试", "你好世界",
+		"汉字", "😀", "𠀀", "􏿿", "ậ", "각", "mixed 中英 123 !@#", "line\nfeed\ttab",
+	]
 	var step: I64 = 0
 	for step < 200 {
 		state = state * 6364136223846793005 as U64 + 1442695040888963407 as U64
-		let idx = ((state >> 33 as U64) % samples.Len() as U64) as I64
+		let idx = ((state >> (33 as U64)) % samples.Len() as U64) as I64
 		let s = samples[idx]
 		// Always-decodable Unicode: UTF-16LE/BE and NFC/NFD round-trips must be exact.
 		let le = EncodeOk(t, .Utf16Le, s, .Strict, "diff utf16le encode")
-		t.Equal(DecodeOk(t, .Utf16Le, le, .Strict, "diff utf16le decode"), s, "diff utf16le roundtrip step " + step.ToString())
+		t.Equal(
+			DecodeOk(t, .Utf16Le, le, .Strict, "diff utf16le decode"),
+			s,
+			"diff utf16le roundtrip step " + step.ToString(),
+		)
 		let be = EncodeOk(t, .Utf16Be, s, .Strict, "diff utf16be encode")
-		t.Equal(DecodeOk(t, .Utf16Be, be, .Strict, "diff utf16be decode"), s, "diff utf16be roundtrip step " + step.ToString())
+		t.Equal(
+			DecodeOk(t, .Utf16Be, be, .Strict, "diff utf16be decode"),
+			s,
+			"diff utf16be roundtrip step " + step.ToString(),
+		)
 		match NormalizeNfd(s) {
 			.Ok(nfd) => match NormalizeNfc(nfd) {
 				.Ok(nfc) => {
@@ -639,7 +709,11 @@ fun TestDifferentialDeterministicRoundTrips(t: ^testing.Test) {
 		}
 		// GB18030 covers every Unicode scalar; decode(encode) must be exact.
 		let gb = EncodeOk(t, .Gb18030, s, .Strict, "diff gb18030 encode")
-		t.Equal(DecodeOk(t, .Gb18030, gb, .Strict, "diff gb18030 decode"), s, "diff gb18030 roundtrip step " + step.ToString())
+		t.Equal(
+			DecodeOk(t, .Gb18030, gb, .Strict, "diff gb18030 decode"),
+			s,
+			"diff gb18030 roundtrip step " + step.ToString(),
+		)
 		step += 1
 	}
 	// Every GB18030 two-byte lead/trail combination decodes and re-encodes to itself.

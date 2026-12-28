@@ -1,26 +1,45 @@
 //! ASCII, ISO-8859-1 (Latin-1), and Windows-1252 transcoding kernels.
 
 /// Windows-1252 mapping for bytes `0x80..0x9F` (`0` marks an undefined byte).
-const CP1252_HI: Slice[U16] = [0x20AC as U16, 0x0000 as U16, 0x201A as U16, 0x0192 as U16, 0x201E as U16, 0x2026 as U16, 0x2020 as U16, 0x2021 as U16, 0x02C6 as U16, 0x2030 as U16, 0x0160 as U16, 0x2039 as U16, 0x0152 as U16, 0x0000 as U16, 0x017D as U16, 0x0000 as U16, 0x0000 as U16, 0x2018 as U16, 0x2019 as U16, 0x201C as U16, 0x201D as U16, 0x2022 as U16, 0x2013 as U16, 0x2014 as U16, 0x02DC as U16, 0x2122 as U16, 0x0161 as U16, 0x203A as U16, 0x0153 as U16, 0x0000 as U16, 0x017E as U16, 0x0178 as U16]
+const CP1252_HI: Slice[U16] = [
+	0x20AC as U16, 0x0000 as U16, 0x201A as U16, 0x0192 as U16, 0x201E as U16, 0x2026 as U16,
+	0x2020 as U16, 0x2021 as U16, 0x02C6 as U16, 0x2030 as U16, 0x0160 as U16, 0x2039 as U16,
+	0x0152 as U16, 0x0000 as U16, 0x017D as U16, 0x0000 as U16, 0x0000 as U16, 0x2018 as U16,
+	0x2019 as U16, 0x201C as U16, 0x201D as U16, 0x2022 as U16, 0x2013 as U16, 0x2014 as U16,
+	0x02DC as U16, 0x2122 as U16, 0x0161 as U16, 0x203A as U16, 0x0153 as U16, 0x0000 as U16,
+	0x017E as U16, 0x0178 as U16,
+]
 
 /// Decodes one Windows-1252 byte to a Unicode scalar, or `-1` if undefined.
 @NoGC
 fun Cp1252DecodeByte(b: I64) -> I64 {
-	if b < 0x80 || b >= 0xA0 { return b }
+	if b < 0x80 || b >= 0xA0 {
+		return b
+	}
 	let v = CP1252_HI[b - 0x80] as I64
-	if v == 0 { return -1 }
+	if v == 0 {
+		return -1
+	}
 	v
 }
 
 /// Encodes one Unicode scalar to a Windows-1252 byte, or `-1` if unmappable.
 @NoGC
 fun Cp1252EncodeCp(cp: I64) -> I64 {
-	if cp < 0x80 { return cp }
-	if cp >= 0xA0 && cp <= 0xFF { return cp }
-	if cp < 0x80 || cp > 0xFFFF { return -1 }
+	if cp < 0x80 {
+		return cp
+	}
+	if cp >= 0xA0 && cp <= 0xFF {
+		return cp
+	}
+	if cp < 0x80 || cp > 0xFFFF {
+		return -1
+	}
 	var i: I64 = 0
 	for i < 32 {
-		if CP1252_HI[i] as I64 == cp { return 0x80 + i }
+		if CP1252_HI[i] as I64 == cp {
+			return 0x80 + i
+		}
 		i += 1
 	}
 	-1
@@ -75,8 +94,8 @@ fun DecodeLatin1(data: Slice[U8], dst: List[U8], maxOut: I64) -> I64 ! EncodingE
 			if written + 2 > maxOut {
 				return .Err(EncodingError.LimitExceeded("latin1 decode output limit exceeded"))
 			}
-			dst.Push((0xC0 | cp >> 6) as U8)
-			dst.Push((0x80 | cp & 0x3F) as U8)
+			dst.Push((0xC0 | (cp >> 6)) as U8)
+			dst.Push((0x80 | (cp & 0x3F)) as U8)
 			written += 2
 		}
 		i += 1
