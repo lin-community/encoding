@@ -740,6 +740,7 @@ fun TestDifferentialDeterministicRoundTrips(t: ^testing.Test) {
 	}
 }
 
+@When(BuildTarget.HAS_THREADS)
 fun RaceWorker(seed: U64, iters: I64) -> Bool {
 	let gbkBytes = HexBytes("d6d0cec4c4e3bac3b2e2cad4babad7d6")
 	let text = "中文你好测试汉字"
@@ -829,6 +830,7 @@ fun RaceWorker(seed: U64, iters: I64) -> Bool {
 	ok
 }
 
+@When(BuildTarget.HAS_THREADS)
 fun EncodeOkNoT(text: String) -> List[U8] {
 	match Encode(.Gb18030, text, .Strict) {
 		.Ok(v) => v
@@ -839,6 +841,7 @@ fun EncodeOkNoT(text: String) -> List[U8] {
 	}
 }
 
+@When(BuildTarget.HAS_THREADS)
 @Test
 fun TestConcurrentCodecRace(t: ^testing.Test) {
 	let tasks: List[Task[Bool]] = []

@@ -1,0 +1,208 @@
+//! Deterministic offline Python 3 `codecs` bidirectional cross-interop vectors and malformed-sequence fuzzing.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun InteropVerifyRoundTrip(t: ^testing.Test, cs: Charset, text: String, expectedHex: String, label: String) {
+	let encoded = EncodeOk(t, cs, text, .Strict, label + " encode")
+	t.Equal(HexOfList(encoded), expectedHex, label + " encode matches Python codecs")
+	let decoded = DecodeOk(t, cs, HexBytes(expectedHex), .Strict, label + " decode")
+	t.Equal(decoded, text, label + " decode matches Python codecs")
+}
+
+@Test
+fun TestPythonCodecsGbkBidirectionalInterop(t: ^testing.Test) {
+	InteropVerifyRoundTrip(t, .Gbk, "Hello, World! 123", "48656c6c6f2c20576f726c642120313233", "gbk ascii")
+	InteropVerifyRoundTrip(
+		t,
+		.Gbk,
+		"中文测试：你好，世界！",
+		"d6d0cec4b2e2cad4a3bac4e3bac3a3accac0bde7a3a1",
+		"gbk zh-hans",
+	)
+	InteropVerifyRoundTrip(
+		t,
+		.Gbk,
+		"中华人民共和国北京市朝阳区",
+		"d6d0bbaac8cbc3f1b9b2bacdb9fab1b1bea9cad0b3afd1f4c7f8",
+		"gbk cn-phrase",
+	)
+	InteropVerifyRoundTrip(
+		t,
+		.Gbk,
+		"繁體字測試：臺灣香港澳門",
+		"b7b1f377d7d69c79d487a3bac55f9eb3cfe3b8dbb0c4e954",
+		"gbk zh-hant",
+	)
+	InteropVerifyRoundTrip(
+		t,
+		.Gbk,
+		"标点符号：《》「」【】、；：？！—…",
+		"b1eab5e3b7fbbac5a3baa1b6a1b7a1b8a1b9a1bea1bfa1a2a3bba3baa3bfa3a1a1aaa1ad",
+		"gbk punctuation",
+	)
+	InteropVerifyRoundTrip(
+		t,
+		.Gbk,
+		"全角数字０１２３４５６７８９ＡＢＣａｂｃ",
+		"c8abbdc7cafdd7d6a3b0a3b1a3b2a3b3a3b4a3b5a3b6a3b7a3b8a3b9a3c1a3c2a3c3a3e1a3e2a3e3",
+		"gbk fullwidth",
+	)
+	InteropVerifyRoundTrip(
+		t,
+		.Gbk,
+		"数学符号：±×÷≠≤≥∞∑√∫",
+		"cafdd1a7b7fbbac5a3baa1c0a1c1a1c2a1d9a1dca1dda1dea1c6a1cca1d2",
+		"gbk math",
+	)
+	InteropVerifyRoundTrip(
+		t,
+		.Gbk,
+		"日文假名：あいうえおアイウエオ",
+		"c8d5cec4bcd9c3fba3baa4a2a4a4a4a6a4a8a4aaa5a2a5a4a5a6a5a8a5aa",
+		"gbk kana",
+	)
+	InteropVerifyRoundTrip(
+		t,
+		.Gbk,
+		"俄文：АБВГДЕабвгде",
+		"b6edcec4a3baa7a1a7a2a7a3a7a4a7a5a7a6a7d1a7d2a7d3a7d4a7d5a7d6",
+		"gbk cyrillic",
+	)
+	InteropVerifyRoundTrip(
+		t,
+		.Gbk,
+		"希腊：ΑΒΓΔΕαβγδε",
+		"cfa3c0b0a3baa6a1a6a2a6a3a6a4a6a5a6c1a6c2a6c3a6c4a6c5",
+		"gbk greek",
+	)
+	// GBK extension characters beyond GB2312
+	InteropVerifyRoundTrip(t, .Gbk, "镕喆堃啓峯", "e94686b488d286998d6f", "gbk ext hanzi")
+}
+
+@Test
+fun TestPythonCodecsGb18030FourByteAndSupplementaryInterop(t: ^testing.Test) {
+	InteropVerifyRoundTrip(t, .Gb18030, "Hello, GB18030!", "48656c6c6f2c204742313830333021", "gb18030 ascii")
+	InteropVerifyRoundTrip(
+		t,
+		.Gb18030,
+		"中文测试 + € + ¥ + £ + §",
+		"d6d0cec4b2e2cad4202b20a2e3202b2081308436202b2081308435202b20a1ec",
+		"gb18030 mixed 2b+4b",
+	)
+	// 4-byte BMP scalars (U+0080, U+00FF, U+0100, U+0400, U+20AC, U+3000, U+4E00, U+9FFF, U+FFFD)
+	let bmp4 = "4-byte BMP: " + CpStr(0x0080) + " " + CpStr(0x00FF) + " " + CpStr(0x0100) + " " +
+		CpStr(0x0400) + " € " + CpStr(0x3000) + " 一 " + CpStr(0x9FFF) + " " + CpStr(0xFFFD)
+	InteropVerifyRoundTrip(
+		t,
+		.Gb18030,
+		bmp4,
+		"342d6279746520424d503a20813081302081308b372081308b38208130d13420a2e320a1a120d2bb2082359832208431a437",
+		"gb18030 4-byte BMP",
+	)
+	// CJK Ext-A and Supplementary CJK Ext-B/C
+	let cjkExt = "CJK Ext-A/B: " + CpStr(0x3400) + CpStr(0x4DB5) + CpStr(0x20000) + CpStr(0x2A6D6) + CpStr(0x2B734)
+	InteropVerifyRoundTrip(
+		t,
+		.Gb18030,
+		cjkExt,
+		"434a4b204578742d412f423a208139ee3982358738953282369835f33698399e36",
+		"gb18030 CJK Ext-A/B",
+	)
+	// Supplementary Emoji & Deseret/Musical symbols
+	InteropVerifyRoundTrip(
+		t,
+		.Gb18030,
+		"Emoji & supplementary: 😀🚀🔥🐉🎉𐐷𝄢",
+		"456d6f6a69202620737570706c656d656e746172793a209439fc3695308b349439e6379439ca339439bd359030ec399432be38",
+		"gb18030 emoji+supp",
+	)
+	// Unicode scalar boundary planes (U+007F, U+0080, U+07FF, U+0800, U+D7FF, U+E000, U+FFFF, U+10000, U+10FFFF)
+	let bounds = "Boundary scalars: " + CpStr(0x007F) + CpStr(0x0080) + CpStr(0x07FF) + CpStr(0x0800) +
+		CpStr(0xD7FF) + CpStr(0xE000) + CpStr(0xFFFF) + CpStr(0x10000) + CpStr(0x10FFFF)
+	InteropVerifyRoundTrip(
+		t,
+		.Gb18030,
+		bounds,
+		"426f756e64617279207363616c6172733a207f813081308131b3318131b3328336c738aaa18431a43990308130e3329a35",
+		"gb18030 scalar boundaries",
+	)
+}
+
+@Test
+fun TestPythonCodecsUtf16Latin1Windows1252Interop(t: ^testing.Test) {
+	// UTF-16LE / UTF-16BE raw + BOM-prefixed
+	let latin = "Latin-1: café naïve résumé ÿ"
+	let latinLe = "4c006100740069006e002d0031003a002000630061006600e90020006e006100ef007600650020007200e900730075006d00e9002000ff00"
+	let latinBe = "004c006100740069006e002d0031003a002000630061006600e90020006e006100ef007600650020007200e900730075006d00e9002000ff"
+	InteropVerifyRoundTrip(t, .Utf16Le, latin, latinLe, "utf16le latin")
+	InteropVerifyRoundTrip(t, .Utf16Be, latin, latinBe, "utf16be latin")
+	t.Equal(DecodeOk(t, .Utf16Le, HexBytes("fffe" + latinLe), .Strict, "utf16le bom latin"), latin)
+	t.Equal(DecodeOk(t, .Utf16Be, HexBytes("feff" + latinBe), .Strict, "utf16be bom latin"), latin)
+
+	let cjk = "CJK: 中文日本語한국어"
+	InteropVerifyRoundTrip(t, .Utf16Le, cjk, "43004a004b003a0020002d4e8765e5652c679e8a5cd56dadb4c5", "utf16le cjk")
+	InteropVerifyRoundTrip(t, .Utf16Be, cjk, "0043004a004b003a00204e2d658765e5672c8a9ed55cad6dc5b4", "utf16be cjk")
+
+	let surr = "Surrogates: 😀𐐷𠀀𝅗𝅥" + CpStr(0x10FFFF)
+	let surrLe = "53007500720072006f00670061007400650073003a0020003dd800de01d837dc40d800dc34d85eddffdbffdf"
+	let surrBe = "0053007500720072006f00670061007400650073003a0020d83dde00d801dc37d840dc00d834dd5edbffdfff"
+	InteropVerifyRoundTrip(t, .Utf16Le, surr, surrLe, "utf16le surrogates")
+	InteropVerifyRoundTrip(t, .Utf16Be, surr, surrBe, "utf16be surrogates")
+	t.Equal(DecodeOk(t, .Utf16Le, HexBytes("fffe" + surrLe), .Strict, "utf16le bom surr"), surr)
+	t.Equal(DecodeOk(t, .Utf16Be, HexBytes("feff" + surrBe), .Strict, "utf16be bom surr"), surr)
+	// BOM-only yields empty string; double BOM preserves second U+FEFF
+	t.Equal(DecodeOk(t, .Utf16Le, HexBytes("fffe"), .Strict, "utf16le bom only"), "")
+	t.Equal(DecodeOk(t, .Utf16Be, HexBytes("feff"), .Strict, "utf16be bom only"), "")
+	t.Equal(DecodeOk(t, .Utf16Le, HexBytes("fffefffe"), .Strict, "utf16le double bom"), CpStr(0xFEFF))
+	t.Equal(DecodeOk(t, .Utf16Be, HexBytes("fefffeff"), .Strict, "utf16be double bom"), CpStr(0xFEFF))
+
+	// Latin-1 & Windows-1252 Python vectors
+	InteropVerifyRoundTrip(t, .Latin1, "Aéüñß", "41e9fcf1df", "latin1 accented")
+	InteropVerifyRoundTrip(
+		t,
+		.Windows1252,
+		"Price: €99.95 — “smart” ‘quotes’ … ™ ŒœŠšŽžŸ",
+		"50726963653a208039392e393520972093736d61727494209171756f7465739220852099208c9c8a9a8e9e9f",
+		"cp1252 punctuation",
+	)
+}
+
+@Test
+fun TestMalformedByteSequencesZeroOobFuzz(t: ^testing.Test) {
+	// Tricky malformed sequences: lone surrogates, truncated pairs, illegal trail bytes, 4-byte overflows.
+	let malformedSamples: Slice[String] = [
+		"80", "81", "fe", "ff", "8130", "813081", "813041", "81308141", "817f", "fe39fe39",
+		"e3329a36", "00d8", "00dc", "00d841", "00d800d800dc", "d800", "dc00", "d8000041",
+		"d800d800dc00", "ff",
+	]
+	let charsets: Slice[Charset] = [
+		.Ascii, .Latin1, .Windows1252, .Utf16Le, .Utf16Be, .Gbk, .Gb18030,
+	]
+	for cs in charsets {
+		for hex in malformedSamples {
+			let raw = HexBytes(hex)
+			// Strict mode must either succeed cleanly or return a structured error (never panic/OOB).
+			_ = Decode(cs, raw.AsSlice(), .Strict)
+			// Replace mode must always succeed and produce valid UTF-8.
+			let rep = DecodeOk(t, cs, raw, .Replace, "fuzz replace " + hex)
+			let repBytes = rep.Bytes()
+			var idx: I64 = 0
+			for idx < repBytes.Len() {
+				let step = DecodeUtf8At(repBytes, idx, repBytes.Len())
+				t.Equal(StepErr(step), UTF8_OK, "Replace output must always be valid UTF-8 for " + hex)
+				idx += StepLen(step)
+			}
+		}
+	}
+	// Lone high surrogate followed by valid surrogate pair in Replace mode yields U+FFFD + U+10000
+	t.Equal(
+		DecodeOk(t, .Utf16Le, HexBytes("00d800d800dc"), .Replace, "utf16le lone high + valid pair"),
+		CpStr(0xFFFD) + CpStr(0x10000),
+	)
+	t.Equal(
+		DecodeOk(t, .Utf16Be, HexBytes("d800d800dc00"), .Replace, "utf16be lone high + valid pair"),
+		CpStr(0xFFFD) + CpStr(0x10000),
+	)
+}
