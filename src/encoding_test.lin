@@ -859,3 +859,170 @@ fun TestConcurrentCodecRace(t: ^testing.Test) {
 	}
 	t.Assert(allOk, "4 concurrent codec workers completed with exact outputs")
 }
+
+@Test
+fun TestSimdBoundaryAndMalformedFailClosed(t: ^testing.Test) {
+	// Test invalid bytes placed at every offset 0..35 across 16-byte and 32-byte SIMD boundaries.
+	var off: I64 = 0
+	for off <= 35 {
+		let asciiBuf: List[U8] = []
+		var k: I64 = 0
+		for k < off {
+			asciiBuf.Push(b'A' + (k % 26) as U8)
+			k += 1
+		}
+		asciiBuf.Push(0x80u8)
+		asciiBuf.Push(b'Z')
+		ExpectDecodeErr(t, .Ascii, asciiBuf, .Strict, .InvalidSequence, "ascii simd boundary " + off.ToString())
+		let rep = DecodeOk(t, .Ascii, asciiBuf, .Replace, "ascii simd replace " + off.ToString())
+		t.Equal(rep.Len(), off + 4, "ascii replace length at boundary " + off.ToString())
+
+		// Latin-1 roundtrip across SIMD boundary with single high byte at `off`.
+		let latDec = DecodeOk(t, .Latin1, asciiBuf, .Strict, "latin1 boundary decode")
+		let latEnc = EncodeOk(t, .Latin1, latDec, .Strict, "latin1 boundary encode")
+		t.Equal(HexOfList(latEnc), HexOfList(asciiBuf), "latin1 boundary roundtrip " + off.ToString())
+
+		// UTF-16LE lone high surrogate after `off` ASCII code units.
+		let u16Buf: List[U8] = []
+		k = 0
+		for k < off {
+			u16Buf.Push(b'a' + (k % 26) as U8)
+			u16Buf.Push(0u8)
+			k += 1
+		}
+		u16Buf.Push(0x00u8)
+		u16Buf.Push(0xD8u8)
+		ExpectDecodeErr(t, .Utf16Le, u16Buf, .Strict, .InvalidSequence, "utf16le lone hi at " + off.ToString())
+		let u16Rep = DecodeOk(t, .Utf16Le, u16Buf, .Replace, "utf16le replace at " + off.ToString())
+		t.Equal(u16Rep.Len(), off + 3, "utf16le replace len at " + off.ToString())
+		off += 1
+	}
+
+	// Malformed UTF-8 (overlong, surrogate, > U+10FFFF, truncated) rejected fail-closed in EncodeSlice.
+	let badUtf8: Slice[String] = [
+		"c080", "e08080", "eda080", "edbfbf", "f0808080", "f4908080", "80", "ff",
+	]
+	for hex in badUtf8 {
+		let raw = HexBytes("4142434445464748494a4b4c4d4e4f50" + hex)
+		match EncodeSlice(.Gbk, raw.AsSlice(), .Strict) {
+			.Ok(_) => t.Fail("expected invalid UTF-8 error for " + hex)
+			.Err(e) => t.Equal(e.kind.ToString(), "invalid sequence", "bad utf8 " + hex)
+		}
+		match EncodeSlice(.Utf16Le, raw.AsSlice(), .Strict) {
+			.Ok(_) => t.Fail("expected invalid UTF-8 error for utf16 " + hex)
+			.Err(e) => t.Equal(e.kind.ToString(), "invalid sequence", "bad utf8 utf16 " + hex)
+		}
+	}
+	let truncUtf8: Slice[String] = ["c2", "e282", "f09f98"]
+	for hex in truncUtf8 {
+		let raw = HexBytes("4142434445464748494a4b4c4d4e4f50" + hex)
+		match EncodeSlice(.Gb18030, raw.AsSlice(), .Strict) {
+			.Ok(_) => t.Fail("expected truncated UTF-8 error for " + hex)
+			.Err(e) => t.Equal(e.kind.ToString(), "truncated sequence", "trunc utf8 " + hex)
+		}
+	}
+}
+
+@Test
+fun TestEncodeSliceAndNormalizeIntoApis(t: ^testing.Test) {
+	let text = "Hello 世界 😀 Café"
+	let direct = EncodeOk(t, .Gb18030, text, .Strict, "encode gb18030")
+	let viaSlice = match EncodeSlice(.Gb18030, text.Bytes(), .Strict) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("EncodeSlice failed: " + e.ToString())
+			let empty: List[U8] = []
+			empty
+		}
+	}
+	t.Equal(HexOfList(viaSlice), HexOfList(direct), "EncodeSlice matches Encode")
+
+	// Append onto existing non-empty dst buffer (zero-alloc reuse).
+	var dst: List[U8] = [b'[']
+	let n = match EncodeSliceInto(.Gbk, "中文ABC".Bytes(), .Strict, var dst) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("EncodeSliceInto failed: " + e.ToString())
+			0
+		}
+	}
+	dst.Push(b']')
+	t.Equal(n, 7, "EncodeSliceInto appended 7 bytes")
+	t.Equal(dst.Len(), 9, "dst retains prefix and suffix")
+
+	// NormalizeNfcInto / NormalizeNfdInto on pure ASCII and combining marks, plus limits.
+	var normDst: List[U8] = [b'>']
+	let asciiStr = "Pure ASCII 0123456789 fast path!"
+	let na = match NormalizeNfcInto(asciiStr, var normDst) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("NormalizeNfcInto ascii failed: " + e.ToString())
+			0
+		}
+	}
+	t.Equal(na, asciiStr.Len(), "NormalizeNfcInto ascii length")
+	t.Equal(String.FromBytes(normDst), ">" + asciiStr, "NormalizeNfcInto ascii preserves prefix")
+
+	normDst.Clear()
+	let src = "ậéÅ각"
+	let nfcLen = match NormalizeNfcInto(src, var normDst) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("NormalizeNfcInto failed: " + e.ToString())
+			0
+		}
+	}
+	let nfcExpect = match NormalizeNfc(src) {
+		.Ok(v) => v
+		.Err(_) => ""
+	}
+	t.Equal(nfcLen, nfcExpect.Len(), "NormalizeNfcInto len matches NormalizeNfc")
+	t.Equal(String.FromBytes(normDst), nfcExpect, "NormalizeNfcInto bytes match NormalizeNfc")
+
+	normDst.Clear()
+	let nfdLen = match NormalizeNfdInto(nfcExpect, var normDst) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("NormalizeNfdInto failed: " + e.ToString())
+			0
+		}
+	}
+	let nfdExpect = match NormalizeNfd(nfcExpect) {
+		.Ok(v) => v
+		.Err(_) => ""
+	}
+	t.Equal(nfdLen, nfdExpect.Len(), "NormalizeNfdInto len matches NormalizeNfd")
+	t.Equal(String.FromBytes(normDst), nfdExpect, "NormalizeNfdInto bytes match NormalizeNfd")
+
+	// Exact output limit boundary on NormalizeNfcIntoWithLimits.
+	let limExact = EncodingLimits{ maxInputBytes: 1024; maxOutputBytes: nfcExpect.Len() }
+	let limSmall = EncodingLimits{ maxInputBytes: 1024; maxOutputBytes: nfcExpect.Len() - 1 }
+	normDst.Clear()
+	match NormalizeNfcIntoWithLimits(src, var normDst, limExact) {
+		.Ok(v) => t.Equal(v, nfcExpect.Len(), "exact output limit passes")
+		.Err(e) => t.Fail("exact output limit failed: " + e.ToString())
+	}
+	normDst.Clear()
+	match NormalizeNfcIntoWithLimits(src, var normDst, limSmall) {
+		.Ok(_) => t.Fail("expected LimitExceeded for maxOutputBytes - 1")
+		.Err(e) => t.Equal(e.kind.ToString(), "limit exceeded", "limit exceeded kind")
+	}
+
+	// Empty List[U8].New() growth across multiple chunks (tests SetLen before Reserve invariant).
+	var growDst = List[U8].New()
+	let bigAscii = StringBuilder.New()
+	var i: I64 = 0
+	for i < 200 {
+		bigAscii.Append("中文测试ABC123 ")
+		i += 1
+	}
+	let bigText = bigAscii.Build()
+	let bigGbk = EncodeOk(t, .Gbk, bigText, .Strict, "big gbk encode")
+	match DecodeInto(.Gbk, bigGbk.AsSlice(), .Strict, var growDst) {
+		.Ok(v) => {
+			t.Equal(v, bigText.Len(), "DecodeInto from empty list length")
+			t.Equal(String.FromBytes(growDst), bigText, "DecodeInto from empty list content")
+		}
+		.Err(e) => t.Fail("DecodeInto from empty list failed: " + e.ToString())
+	}
+}

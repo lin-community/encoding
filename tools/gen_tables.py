@@ -40,11 +40,29 @@ def gen_gb():
         for trail in trails:
             decode_table.append(ord(bytes([lead, trail]).decode("gb18030")))
     assert len(decode_table) == 23940
-    # encode table: sorted by Unicode code point, packed (cp << 16) | gb_bytes
-    encode_table = []
-    for cp in sorted(gb18030):
-        encode_table.append((cp << 16) | gb18030[cp])
-    assert len(encode_table) == 23940
+    # two-stage O(1) BMP encode table (64 code points per page):
+    # entry = 0 if unmapped, else (gbkValid << 15) | ((lead - 0x81) << 8) | trail
+    page_index = [0] * 1024
+    page_data = [0] * 64  # block 0 is all zeros (unmapped)
+    for page in range(1024):
+        base_cp = page << 6
+        block = [0] * 64
+        non_empty = False
+        for off in range(64):
+            cp = base_cp + off
+            if cp in gb18030:
+                code = gb18030[cp]
+                lead = code >> 8
+                trail = code & 0xFF
+                valid_bit = 0x8000 if (lead, trail) in gbk_valid else 0
+                entry = valid_bit | ((lead - 0x81) << 8) | trail
+                assert entry != 0
+                block[off] = entry
+                non_empty = True
+        if non_empty:
+            assert len(page_data) <= 65535
+            page_index[page] = len(page_data)
+            page_data.extend(block)
     # GBK validity bitset over the 23940 positions
     valid_words = [0] * ((23940 + 31) // 32)
     for lead, trail in gbk_valid:
@@ -85,8 +103,11 @@ def gen_gb():
         "/// GB18030 two-byte decode table indexed by `(lead-0x81)*190 + trailIndex` (U+0000..U+FFFF).",
         "const GB_DECODE: Slice[U16] = [" + fmt(decode_table, "U16") + "]",
         "",
-        "/// Sorted-by-Unicode two-byte encode table packed as `(cp << 16) | (lead << 8) | trail`.",
-        "const GB_ENCODE: Slice[U32] = [" + fmt(encode_table, "U32") + "]",
+        "/// First-stage BMP encode page directory (`cp >> 6` -> base offset in `GB_ENC_DATA`).",
+        "const GB_ENC_PAGE: Slice[U16] = [" + fmt(page_index, "U16") + "]",
+        "",
+        "/// Second-stage BMP encode blocks (`(gbkValid << 15) | ((lead - 0x81) << 8) | trail`, `0` = unmapped).",
+        "const GB_ENC_DATA: Slice[U16] = [" + fmt(page_data, "U16") + "]",
         "",
         "/// GBK validity bitset over the 23940 two-byte positions (GB18030 minus 2149 entries).",
         "const GBK_VALID_BITS: Slice[U32] = [" + fmt(valid_words, "U32") + "]",
@@ -108,26 +129,59 @@ def gen_gb():
         f.write("\n".join(lines))
 
 def gen_unicode():
-    ccc_pack = []
+    ccc_supp = []
+    ccc_bmp = {}
     full = {}
     for cp in range(0x110000):
         c = unicodedata.combining(chr(cp))
         if c:
-            ccc_pack.append((cp << 8) | c)
+            if cp <= 0xFFFF:
+                ccc_bmp[cp] = c
+            else:
+                ccc_supp.append((cp << 8) | c)
         if 0xAC00 <= cp <= 0xD7A3:
             continue
         nfd = unicodedata.normalize("NFD", chr(cp))
         seq = [ord(ch) for ch in nfd]
         if seq != [cp]:
             full[cp] = seq
+    # Two-stage O(1) BMP CCC table (64 code points per page).
+    ccc_page = [0] * 1024
+    ccc_data = [0] * 64
+    for page in range(1024):
+        base_cp = page << 6
+        block = [ccc_bmp.get(base_cp + off, 0) for off in range(64)]
+        if any(block):
+            ccc_page[page] = len(ccc_data)
+            ccc_data.extend(block)
+    # NFD metadata & pre-packed vals: each val is `(ccc << 21) | cp`.
     keys = sorted(full)
-    meta = []
+    key_to_meta = {}
     vals = []
+    supp_nfd_keys = []
+    supp_nfd_meta = []
     for cp in keys:
         seq = full[cp]
         assert 1 <= len(seq) <= 4
-        meta.append((len(vals) << 3) | len(seq))
-        vals.extend(seq)
+        m = (len(vals) << 3) | len(seq)
+        for d in seq:
+            dc = unicodedata.combining(chr(d))
+            vals.append((dc << 21) | d)
+        if cp <= 0xFFFF:
+            assert m != 0 and m <= 65535
+            key_to_meta[cp] = m
+        else:
+            supp_nfd_keys.append(cp)
+            supp_nfd_meta.append(m)
+    # Two-stage O(1) BMP NFD table: `0` = no decomposition, else `(offset << 3) | count` into `NFD_VALS`.
+    nfd_page = [0] * 1024
+    nfd_data = [0] * 64
+    for page in range(1024):
+        base_cp = page << 6
+        block = [key_to_meta.get(base_cp + off, 0) for off in range(64)]
+        if any(block):
+            nfd_page[page] = len(nfd_data)
+            nfd_data.extend(block)
     comp = []
     for cp in range(0x110000):
         if 0xAC00 <= cp <= 0xD7A3:
@@ -138,28 +192,53 @@ def gen_unicode():
             if len(seq) == 2:
                 a, b = seq
                 if unicodedata.normalize("NFC", chr(a) + chr(b)) == chr(cp):
+                    assert unicodedata.combining(chr(cp)) == 0
                     comp.append((a, b, cp))
     comp.sort()
-    comp_pack = [(a << 42) | (b << 21) | cp for a, b, cp in comp]
-    assert max(comp_pack) < (1 << 64)
+    comp_hash = [0] * 2048
+    max_probe = 0
+    for a, b, cp in comp:
+        packed = (a << 42) | (b << 21) | cp
+        assert packed != 0 and packed < (1 << 64)
+        h = ((((a * 2654435761) & 0xFFFFFFFF) ^ ((b * 40503) & 0xFFFFFFFF)) >> 11) & 2047
+        probes = 1
+        while comp_hash[h] != 0:
+            h = (h + 1) & 2047
+            probes += 1
+        comp_hash[h] = packed
+        if probes > max_probe:
+            max_probe = probes
+    print(f"CCC_BMP: data={len(ccc_data)}, supp={len(ccc_supp)}; NFD_BMP: data={len(nfd_data)}, supp={len(supp_nfd_keys)}; COMP_HASH: {len(comp)}/2048 max_probe={max_probe}")
     lines = [
         "//! Static Unicode canonical normalization tables (Unicode 17.0).",
         "//! Generated by encoding/tools/gen_tables.py; do not edit by hand.",
         "",
-        "/// Non-zero canonical combining classes packed as `(cp << 8) | ccc`, sorted by code point.",
-        "const CCC_PACK: Slice[U32] = [" + fmt(ccc_pack, "U32") + "]",
+        "/// First-stage BMP CCC page directory (`cp >> 6` -> base offset in `CCC_BMP_DATA`).",
+        "const CCC_BMP_PAGE: Slice[U16] = [" + fmt(ccc_page, "U16") + "]",
         "",
-        "/// Sorted code points with a full canonical decomposition (Hangul handled algorithmically).",
-        "const NFD_KEYS: Slice[U32] = [" + fmt(keys, "U32") + "]",
+        "/// Second-stage BMP CCC blocks (64 bytes per page).",
+        "const CCC_BMP_DATA: Slice[U8] = [" + fmt(ccc_data, "U8") + "]",
         "",
-        "/// Per-key metadata packed as `(offset << 3) | length` into `NFD_VALS`.",
-        "const NFD_META: Slice[U32] = [" + fmt(meta, "U32") + "]",
+        "/// Supplementary (> U+FFFF) non-zero CCC entries packed as `(cp << 8) | ccc`, sorted.",
+        "const CCC_SUPP: Slice[U32] = [" + fmt(ccc_supp, "U32") + "]",
         "",
-        "/// Flat canonical decomposition code point sequences.",
+        "/// First-stage BMP NFD page directory (`cp >> 6` -> base offset in `NFD_BMP_DATA`).",
+        "const NFD_BMP_PAGE: Slice[U16] = [" + fmt(nfd_page, "U16") + "]",
+        "",
+        "/// Second-stage BMP NFD metadata blocks (`0` = none, else `(offset << 3) | count` into `NFD_VALS`).",
+        "const NFD_BMP_DATA: Slice[U16] = [" + fmt(nfd_data, "U16") + "]",
+        "",
+        "/// Sorted supplementary (> U+FFFF) code points with a canonical decomposition.",
+        "const NFD_SUPP_KEYS: Slice[U32] = [" + fmt(supp_nfd_keys, "U32") + "]",
+        "",
+        "/// Per-key metadata `(offset << 3) | count` into `NFD_VALS` for `NFD_SUPP_KEYS`.",
+        "const NFD_SUPP_META: Slice[U32] = [" + fmt(supp_nfd_meta, "U32") + "]",
+        "",
+        "/// Flat canonical decomposition sequences pre-packed as `(ccc << 21) | cp`.",
         "const NFD_VALS: Slice[U32] = [" + fmt(vals, "U32") + "]",
         "",
-        "/// Sorted canonical composition pairs packed as `(a << 42) | (b << 21) | composed`.",
-        "const COMP_PACK: Slice[U64] = [" + fmt(comp_pack, "U64") + "]",
+        "/// Open-addressed 2048-slot hash table for canonical composition `(a << 42) | (b << 21) | composed` (`0` = empty).",
+        "const COMP_HASH: Slice[U64] = [" + fmt(comp_hash, "U64") + "]",
         "",
     ]
     with open(OUT_UNI, "w", encoding="utf-8", newline="\n") as f:

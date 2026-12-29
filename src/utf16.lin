@@ -1,4 +1,6 @@
-//! UTF-16LE / UTF-16BE decoding (with BOM detection and surrogate pairs) and encoding.
+//! UTF-16LE / UTF-16BE SIMD + `@NoGC` decoding (with BOM detection and surrogate pairs) and encoding.
+
+import core.simd
 
 /// Detects a UTF-16 byte-order mark at the start of `data`.
 pub fun DetectUtf16Bom(data: Slice[U8]) -> ?Charset {
@@ -16,32 +18,314 @@ pub fun DetectUtf16Bom(data: Slice[U8]) -> ?Charset {
 	.None
 }
 
-/// Reads a UTF-16 code unit at byte offset `i` in the selected endianness.
-@NoGC
-fun ReadUnit(data: Slice[U8], i: I64, bigEndian: Bool) -> I64 {
-	if bigEndian {
-		((data[i] as I64) << 8) | (data[i + 1] as I64)
-	} else {
-		((data[i + 1] as I64) << 8) | (data[i] as I64)
-	}
+const U16_OK: I64 = 0
+const U16_NEED_CAP: I64 = 1
+const U16_LIMIT: I64 = 2
+const U16_TRUNC_ODD: I64 = 3
+const U16_LONE_HI: I64 = 4
+const U16_TRUNC_PAIR: I64 = 5
+const U16_BAD_LO: I64 = 6
+const U16_LONE_LO: I64 = 7
+const U16_UTF8_INVALID: I64 = 8
+const U16_UTF8_TRUNC: I64 = 9
+
+struct U16State {
+	inIdx: I64
+	outIdx: I64
+	status: I64
 }
 
-/// Appends one UTF-16 code unit to `dst`.
-fun PushUnit(dst: List[U8], u: I64, bigEndian: Bool) {
-	if bigEndian {
-		dst.Push(((u >> 8) & 0xFF) as U8)
-		dst.Push((u & 0xFF) as U8)
-	} else {
-		dst.Push((u & 0xFF) as U8)
-		dst.Push(((u >> 8) & 0xFF) as U8)
+@NoGC
+// SAFETY: caller pins all raw pointer parameters with valid bounds for the call duration.
+unsafe fun DecodeUtf16Kernel(
+	src: *U8,
+	n: I64,
+	startIn: I64,
+	dst: *U8,
+	startOut: I64,
+	outCap: I64,
+	maxOut: I64,
+	bigEndian: Bool,
+	replace: Bool,
+) -> U16State {
+	let outLim = if outCap < maxOut { outCap } else { maxOut }
+	let zero = simd.U8x16.Zero()
+	let maskLe = simd.U8x16.New(
+		0x80u8,
+		0xFFu8,
+		0x80u8,
+		0xFFu8,
+		0x80u8,
+		0xFFu8,
+		0x80u8,
+		0xFFu8,
+		0x80u8,
+		0xFFu8,
+		0x80u8,
+		0xFFu8,
+		0x80u8,
+		0xFFu8,
+		0x80u8,
+		0xFFu8,
+	)
+	let maskBe = simd.U8x16.New(
+		0xFFu8,
+		0x80u8,
+		0xFFu8,
+		0x80u8,
+		0xFFu8,
+		0x80u8,
+		0xFFu8,
+		0x80u8,
+		0xFFu8,
+		0x80u8,
+		0xFFu8,
+		0x80u8,
+		0xFFu8,
+		0x80u8,
+		0xFFu8,
+		0x80u8,
+	)
+	let packLeLo = simd.U8x16.New(
+		0u8,
+		2u8,
+		4u8,
+		6u8,
+		8u8,
+		10u8,
+		12u8,
+		14u8,
+		0x80u8,
+		0x80u8,
+		0x80u8,
+		0x80u8,
+		0x80u8,
+		0x80u8,
+		0x80u8,
+		0x80u8,
+	)
+	let packLeHi = simd.U8x16.New(
+		0x80u8,
+		0x80u8,
+		0x80u8,
+		0x80u8,
+		0x80u8,
+		0x80u8,
+		0x80u8,
+		0x80u8,
+		0u8,
+		2u8,
+		4u8,
+		6u8,
+		8u8,
+		10u8,
+		12u8,
+		14u8,
+	)
+	let packBeLo = simd.U8x16.New(
+		1u8,
+		3u8,
+		5u8,
+		7u8,
+		9u8,
+		11u8,
+		13u8,
+		15u8,
+		0x80u8,
+		0x80u8,
+		0x80u8,
+		0x80u8,
+		0x80u8,
+		0x80u8,
+		0x80u8,
+		0x80u8,
+	)
+	let packBeHi = simd.U8x16.New(
+		0x80u8,
+		0x80u8,
+		0x80u8,
+		0x80u8,
+		0x80u8,
+		0x80u8,
+		0x80u8,
+		0x80u8,
+		1u8,
+		3u8,
+		5u8,
+		7u8,
+		9u8,
+		11u8,
+		13u8,
+		15u8,
+	)
+	let asciiMask = if bigEndian { maskBe } else { maskLe }
+	let packLo = if bigEndian { packBeLo } else { packLeLo }
+	let packHi = if bigEndian { packBeHi } else { packLeHi }
+	var i = startIn
+	var w = startOut
+	// SAFETY: caller pins `src[0..n]` and `dst[0..outCap]`; all reads stay `< n` and writes stay `< outLim <= outCap`.
+	unsafe {
+		for i < n {
+			if i + 1 >= n {
+				if !replace {
+					return U16State{ inIdx: i; outIdx: w; status: U16_TRUNC_ODD }
+				}
+				if w + 3 > outLim {
+					if w + 3 > maxOut {
+						return U16State{ inIdx: i; outIdx: w; status: U16_LIMIT }
+					}
+					return U16State{ inIdx: i; outIdx: w; status: U16_NEED_CAP }
+				}
+				w += WriteFffdPtr(dst, w)
+				i += 1
+				continue
+			}
+			let u = if bigEndian {
+				((src[i] as I64) << 8) | (src[i + 1] as I64)
+			} else {
+				((src[i + 1] as I64) << 8) | (src[i] as I64)
+			}
+			if u < 0x80 {
+				// SIMD 32-byte (16 UTF-16 code units -> 16 ASCII bytes) bulk path only when ASCII begins.
+				if i + 32 <= n && w + 16 <= outLim {
+					var advanced = false
+					for i + 32 <= n && w + 16 <= outLim {
+						let v0 = simd.U8x16.Load(src + i)
+						let v1 = simd.U8x16.Load(src + i + 16)
+						if ((v0 | v1) & asciiMask).EqMask(zero) != 0xFFFFu32 {
+							break
+						}
+						let packed = v0.Shuffle(packLo) | v1.Shuffle(packHi)
+						packed.Store(dst + w)
+						i += 32
+						w += 16
+						advanced = true
+					}
+					if advanced {
+						continue
+					}
+				}
+				if w + 1 > outLim {
+					if w + 1 > maxOut {
+						return U16State{ inIdx: i; outIdx: w; status: U16_LIMIT }
+					}
+					return U16State{ inIdx: i; outIdx: w; status: U16_NEED_CAP }
+				}
+				dst[w] = u as U8
+				w += 1
+				i += 2
+				continue
+			}
+			if u < 0x800 {
+				if w + 2 > outLim {
+					if w + 2 > maxOut {
+						return U16State{ inIdx: i; outIdx: w; status: U16_LIMIT }
+					}
+					return U16State{ inIdx: i; outIdx: w; status: U16_NEED_CAP }
+				}
+				dst[w] = (0xC0 | (u >> 6)) as U8
+				dst[w + 1] = (0x80 | (u & 0x3F)) as U8
+				w += 2
+				i += 2
+				continue
+			}
+			if u < 0xD800 || u > 0xDFFF {
+				if w + 3 > outLim {
+					if w + 3 > maxOut {
+						return U16State{ inIdx: i; outIdx: w; status: U16_LIMIT }
+					}
+					return U16State{ inIdx: i; outIdx: w; status: U16_NEED_CAP }
+				}
+				dst[w] = (0xE0 | (u >> 12)) as U8
+				dst[w + 1] = (0x80 | ((u >> 6) & 0x3F)) as U8
+				dst[w + 2] = (0x80 | (u & 0x3F)) as U8
+				w += 3
+				i += 2
+				continue
+			}
+			if u <= 0xDBFF {
+				if i + 2 >= n {
+					if !replace {
+						return U16State{ inIdx: i; outIdx: w; status: U16_LONE_HI }
+					}
+					if w + 3 > outLim {
+						if w + 3 > maxOut {
+							return U16State{ inIdx: i; outIdx: w; status: U16_LIMIT }
+						}
+						return U16State{ inIdx: i; outIdx: w; status: U16_NEED_CAP }
+					}
+					w += WriteFffdPtr(dst, w)
+					i += 2
+					continue
+				}
+				if i + 3 >= n {
+					if !replace {
+						return U16State{ inIdx: i; outIdx: w; status: U16_TRUNC_PAIR }
+					}
+					if w + 3 > outLim {
+						if w + 3 > maxOut {
+							return U16State{ inIdx: i; outIdx: w; status: U16_LIMIT }
+						}
+						return U16State{ inIdx: i; outIdx: w; status: U16_NEED_CAP }
+					}
+					w += WriteFffdPtr(dst, w)
+					i += 2
+					continue
+				}
+				let lo = if bigEndian {
+					((src[i + 2] as I64) << 8) | (src[i + 3] as I64)
+				} else {
+					((src[i + 3] as I64) << 8) | (src[i + 2] as I64)
+				}
+				if lo < 0xDC00 || lo > 0xDFFF {
+					if !replace {
+						return U16State{ inIdx: i; outIdx: w; status: U16_BAD_LO }
+					}
+					if w + 3 > outLim {
+						if w + 3 > maxOut {
+							return U16State{ inIdx: i; outIdx: w; status: U16_LIMIT }
+						}
+						return U16State{ inIdx: i; outIdx: w; status: U16_NEED_CAP }
+					}
+					w += WriteFffdPtr(dst, w)
+					i += 2
+					continue
+				}
+				if w + 4 > outLim {
+					if w + 4 > maxOut {
+						return U16State{ inIdx: i; outIdx: w; status: U16_LIMIT }
+					}
+					return U16State{ inIdx: i; outIdx: w; status: U16_NEED_CAP }
+				}
+				let cp = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00)
+				w += WriteUtf8Ptr(dst, w, cp)
+				i += 4
+				continue
+			}
+			// Lone low surrogate (0xDC00..0xDFFF)
+			if !replace {
+				return U16State{ inIdx: i; outIdx: w; status: U16_LONE_LO }
+			}
+			if w + 3 > outLim {
+				if w + 3 > maxOut {
+					return U16State{ inIdx: i; outIdx: w; status: U16_LIMIT }
+				}
+				return U16State{ inIdx: i; outIdx: w; status: U16_NEED_CAP }
+			}
+			w += WriteFffdPtr(dst, w)
+			i += 2
+		}
 	}
+	U16State{ inIdx: i; outIdx: w; status: U16_OK }
 }
 
 /// Decodes UTF-16 bytes into UTF-8, appending to `dst` (returns bytes appended).
 fun DecodeUtf16(data: Slice[U8], bigEndian: Bool, mode: ErrorMode, dst: List[U8], maxOut: I64) -> I64 ! EncodingError {
 	let n = data.Len()
+	if n == 0 {
+		return .Ok(0)
+	}
 	var i: I64 = 0
-	var written: I64 = 0
 	if n >= 2 {
 		if !bigEndian && data[0] == 0xFF as U8 && data[1] == 0xFE as U8 {
 			i = 2
@@ -50,152 +334,337 @@ fun DecodeUtf16(data: Slice[U8], bigEndian: Bool, mode: ErrorMode, dst: List[U8]
 			i = 2
 		}
 	}
+	let replace = match mode {
+		.Strict => false
+		.Replace => true
+	}
+	let base = dst.Len()
+	var written: I64 = 0
 	for i < n {
-		if i + 1 >= n {
-			match mode {
-				.Strict => {
-					return .Err(EncodingError.TruncatedSequence("utf16: odd trailing byte"))
-				}
-				.Replace => {
-					if written + 3 > maxOut {
-						return .Err(EncodingError.LimitExceeded("utf16 decode output limit exceeded"))
-					}
-					AppendFffd(dst)
-					written += 3
-					i += 1
-				}
+		let spare = dst.Cap() - (base + written)
+		if spare < 16 && written < maxOut {
+			let add = ChunkReserve(written, maxOut, n - i, 2)
+			if add > 0 {
+				dst.Reserve(add)
 			}
-			continue
 		}
-		let u = ReadUnit(data, i, bigEndian)
-		if u >= 0xD800 && u <= 0xDBFF {
-			if i + 2 >= n {
-				match mode {
-					.Strict => {
-						return .Err(EncodingError.InvalidSequence("utf16: lone high surrogate"))
-					}
-					.Replace => {
-						if written + 3 > maxOut {
-							return .Err(EncodingError.LimitExceeded("utf16 decode output limit exceeded"))
-						}
-						AppendFffd(dst)
-						written += 3
-						i += 2
-					}
-				}
-				continue
-			}
-			if i + 3 >= n {
-				match mode {
-					.Strict => {
-						return .Err(EncodingError.TruncatedSequence("utf16: truncated surrogate pair"))
-					}
-					.Replace => {
-						if written + 3 > maxOut {
-							return .Err(EncodingError.LimitExceeded("utf16 decode output limit exceeded"))
-						}
-						AppendFffd(dst)
-						written += 3
-						i += 2
-					}
-				}
-				continue
-			}
-			let lo = ReadUnit(data, i + 2, bigEndian)
-			if lo < 0xDC00 || lo > 0xDFFF {
-				match mode {
-					.Strict => {
-						return .Err(EncodingError.InvalidSequence("utf16: high surrogate followed by non-low surrogate"))
-					}
-					.Replace => {
-						if written + 3 > maxOut {
-							return .Err(EncodingError.LimitExceeded("utf16 decode output limit exceeded"))
-						}
-						AppendFffd(dst)
-						written += 3
-						i += 2
-					}
-				}
-				continue
-			}
-			let cp = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00)
-			if written + 4 > maxOut {
+		let outCap = dst.Cap() - base
+		var st = U16State{ inIdx: i; outIdx: written; status: U16_OK }
+		fixed (data, dst) {
+			// SAFETY: `data` and `dst` are pinned; `outCap == dst.Cap() - base`.
+			st = unsafe DecodeUtf16Kernel(data.AsPtr(), n, i, dst.AsPtr() + base, written, outCap, maxOut, bigEndian, replace)
+		}
+		i = st.inIdx
+		written = st.outIdx
+		// SAFETY: `base + written <= dst.Cap()` and all written bytes are initialized.
+		unsafe dst.SetLen(base + written)
+		if st.status == U16_OK {
+			break
+		}
+		if st.status == U16_NEED_CAP {
+			let add = ChunkReserve(written, maxOut, n - i, 2)
+			if add <= 0 {
 				return .Err(EncodingError.LimitExceeded("utf16 decode output limit exceeded"))
 			}
-			AppendUtf8(dst, cp)
-			written += 4
-			i += 4
+			dst.Reserve(add)
 			continue
 		}
-		if u >= 0xDC00 && u <= 0xDFFF {
-			match mode {
-				.Strict => {
-					return .Err(EncodingError.InvalidSequence("utf16: lone low surrogate"))
-				}
-				.Replace => {
-					if written + 3 > maxOut {
-						return .Err(EncodingError.LimitExceeded("utf16 decode output limit exceeded"))
-					}
-					AppendFffd(dst)
-					written += 3
-					i += 2
-				}
-			}
-			continue
-		}
-		let need = Utf8Len(u)
-		if written + need > maxOut {
+		if st.status == U16_LIMIT {
 			return .Err(EncodingError.LimitExceeded("utf16 decode output limit exceeded"))
 		}
-		AppendUtf8(dst, u)
-		written += need
-		i += 2
+		if st.status == U16_TRUNC_ODD {
+			return .Err(EncodingError.TruncatedSequence("utf16: odd trailing byte"))
+		}
+		if st.status == U16_LONE_HI {
+			return .Err(EncodingError.InvalidSequence("utf16: lone high surrogate"))
+		}
+		if st.status == U16_TRUNC_PAIR {
+			return .Err(EncodingError.TruncatedSequence("utf16: truncated surrogate pair"))
+		}
+		if st.status == U16_BAD_LO {
+			return .Err(EncodingError.InvalidSequence("utf16: high surrogate followed by non-low surrogate"))
+		}
+		return .Err(EncodingError.InvalidSequence("utf16: lone low surrogate"))
+	}
+	.Ok(written)
+}
+
+@NoGC
+// SAFETY: caller pins all raw pointer parameters with valid bounds for the call duration.
+unsafe fun EncodeUtf16Kernel(
+	src: *U8,
+	n: I64,
+	startIn: I64,
+	dst: *U8,
+	startOut: I64,
+	outCap: I64,
+	maxOut: I64,
+	bigEndian: Bool,
+	replace: Bool,
+) -> U16State {
+	let outLim = if outCap < maxOut { outCap } else { maxOut }
+	let hi = simd.U8x16.Splat(0x80u8)
+	let zero = simd.U8x16.Zero()
+	let expLeLo = simd.U8x16.New(
+		0u8,
+		0x80u8,
+		1u8,
+		0x80u8,
+		2u8,
+		0x80u8,
+		3u8,
+		0x80u8,
+		4u8,
+		0x80u8,
+		5u8,
+		0x80u8,
+		6u8,
+		0x80u8,
+		7u8,
+		0x80u8,
+	)
+	let expLeHi = simd.U8x16.New(
+		8u8,
+		0x80u8,
+		9u8,
+		0x80u8,
+		10u8,
+		0x80u8,
+		11u8,
+		0x80u8,
+		12u8,
+		0x80u8,
+		13u8,
+		0x80u8,
+		14u8,
+		0x80u8,
+		15u8,
+		0x80u8,
+	)
+	let expBeLo = simd.U8x16.New(
+		0x80u8,
+		0u8,
+		0x80u8,
+		1u8,
+		0x80u8,
+		2u8,
+		0x80u8,
+		3u8,
+		0x80u8,
+		4u8,
+		0x80u8,
+		5u8,
+		0x80u8,
+		6u8,
+		0x80u8,
+		7u8,
+	)
+	let expBeHi = simd.U8x16.New(
+		0x80u8,
+		8u8,
+		0x80u8,
+		9u8,
+		0x80u8,
+		10u8,
+		0x80u8,
+		11u8,
+		0x80u8,
+		12u8,
+		0x80u8,
+		13u8,
+		0x80u8,
+		14u8,
+		0x80u8,
+		15u8,
+	)
+	let expLo = if bigEndian { expBeLo } else { expLeLo }
+	let expHi = if bigEndian { expBeHi } else { expLeHi }
+	var i = startIn
+	var w = startOut
+	// SAFETY: caller pins `src[0..n]` and `dst[0..outCap]`; all accesses stay within `n` and `outLim <= outCap`.
+	unsafe {
+		for i < n {
+			let b0 = src[i] as I64
+			if b0 < 0x80 {
+				// SIMD 16 ASCII bytes -> 32 UTF-16 bytes bulk path only when ASCII begins.
+				if i + 16 <= n && w + 32 <= outLim {
+					var advanced = false
+					for i + 16 <= n && w + 32 <= outLim {
+						let v = simd.U8x16.Load(src + i)
+						if (v & hi).EqMask(zero) != 0xFFFFu32 {
+							break
+						}
+						v.Shuffle(expLo).Store(dst + w)
+						v.Shuffle(expHi).Store(dst + w + 16)
+						i += 16
+						w += 32
+						advanced = true
+					}
+					if advanced {
+						continue
+					}
+				}
+				if w + 2 > outLim {
+					if w + 2 > maxOut {
+						return U16State{ inIdx: i; outIdx: w; status: U16_LIMIT }
+					}
+					return U16State{ inIdx: i; outIdx: w; status: U16_NEED_CAP }
+				}
+				if bigEndian {
+					dst[w] = 0u8
+					dst[w + 1] = b0 as U8
+				} else {
+					dst[w] = b0 as U8
+					dst[w + 1] = 0u8
+				}
+				w += 2
+				i += 1
+				continue
+			}
+			// Fast inline 3-byte BMP UTF-8 path (covers CJK, punctuation, fullwidth).
+			if b0 >= 0xE1 && b0 <= 0xEF && b0 != 0xED && i + 2 < n {
+				let b1 = src[i + 1] as I64
+				let b2 = src[i + 2] as I64
+				if ((b1 & 0xC0) | ((b2 & 0xC0) << 8)) == 0x8080 {
+					if w + 2 > outLim {
+						if w + 2 > maxOut {
+							return U16State{ inIdx: i; outIdx: w; status: U16_LIMIT }
+						}
+						return U16State{ inIdx: i; outIdx: w; status: U16_NEED_CAP }
+					}
+					let cp3 = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+					if bigEndian {
+						dst[w] = ((cp3 >> 8) & 0xFF) as U8
+						dst[w + 1] = (cp3 & 0xFF) as U8
+					} else {
+						dst[w] = (cp3 & 0xFF) as U8
+						dst[w + 1] = ((cp3 >> 8) & 0xFF) as U8
+					}
+					w += 2
+					i += 3
+					continue
+				}
+			}
+			let step = DecodeUtf8AtPtr(src, i, n)
+			let err = StepErr(step)
+			var cp: I64 = 0
+			var advance: I64 = 1
+			if err != UTF8_OK {
+				if !replace {
+					if err == UTF8_TRUNCATED {
+						return U16State{ inIdx: i; outIdx: w; status: U16_UTF8_TRUNC }
+					}
+					return U16State{ inIdx: i; outIdx: w; status: U16_UTF8_INVALID }
+				}
+				cp = 0xFFFD
+			} else {
+				cp = StepCp(step)
+				advance = StepLen(step)
+			}
+			if cp < 0x10000 {
+				if w + 2 > outLim {
+					if w + 2 > maxOut {
+						return U16State{ inIdx: i; outIdx: w; status: U16_LIMIT }
+					}
+					return U16State{ inIdx: i; outIdx: w; status: U16_NEED_CAP }
+				}
+				if bigEndian {
+					dst[w] = ((cp >> 8) & 0xFF) as U8
+					dst[w + 1] = (cp & 0xFF) as U8
+				} else {
+					dst[w] = (cp & 0xFF) as U8
+					dst[w + 1] = ((cp >> 8) & 0xFF) as U8
+				}
+				w += 2
+			} else {
+				if w + 4 > outLim {
+					if w + 4 > maxOut {
+						return U16State{ inIdx: i; outIdx: w; status: U16_LIMIT }
+					}
+					return U16State{ inIdx: i; outIdx: w; status: U16_NEED_CAP }
+				}
+				let v = cp - 0x10000
+				let hiU = 0xD800 + (v >> 10)
+				let loU = 0xDC00 + (v & 0x3FF)
+				if bigEndian {
+					dst[w] = ((hiU >> 8) & 0xFF) as U8
+					dst[w + 1] = (hiU & 0xFF) as U8
+					dst[w + 2] = ((loU >> 8) & 0xFF) as U8
+					dst[w + 3] = (loU & 0xFF) as U8
+				} else {
+					dst[w] = (hiU & 0xFF) as U8
+					dst[w + 1] = ((hiU >> 8) & 0xFF) as U8
+					dst[w + 2] = (loU & 0xFF) as U8
+					dst[w + 3] = ((loU >> 8) & 0xFF) as U8
+				}
+				w += 4
+			}
+			i += advance
+		}
+	}
+	U16State{ inIdx: i; outIdx: w; status: U16_OK }
+}
+
+/// Encodes UTF-8 bytes into UTF-16 bytes, appending to `dst`.
+fun EncodeUtf16Bytes(
+	data: Slice[U8],
+	bigEndian: Bool,
+	mode: ErrorMode,
+	dst: List[U8],
+	maxOut: I64,
+) -> I64 ! EncodingError {
+	let n = data.Len()
+	if n == 0 {
+		return .Ok(0)
+	}
+	let replace = match mode {
+		.Strict => false
+		.Replace => true
+	}
+	let base = dst.Len()
+	var i: I64 = 0
+	var written: I64 = 0
+	for i < n {
+		let spare = dst.Cap() - (base + written)
+		if spare < 32 && written < maxOut {
+			let add = ChunkReserve(written, maxOut, n - i, 2)
+			if add > 0 {
+				dst.Reserve(add)
+			}
+		}
+		let outCap = dst.Cap() - base
+		var st = U16State{ inIdx: i; outIdx: written; status: U16_OK }
+		fixed (data, dst) {
+			// SAFETY: `data` and `dst` are pinned; `outCap == dst.Cap() - base`.
+			st = unsafe EncodeUtf16Kernel(data.AsPtr(), n, i, dst.AsPtr() + base, written, outCap, maxOut, bigEndian, replace)
+		}
+		i = st.inIdx
+		written = st.outIdx
+		// SAFETY: `base + written <= dst.Cap()` and all written bytes are initialized.
+		unsafe dst.SetLen(base + written)
+		if st.status == U16_OK {
+			break
+		}
+		if st.status == U16_NEED_CAP {
+			let add = ChunkReserve(written, maxOut, n - i, 2)
+			if add <= 0 {
+				return .Err(EncodingError.LimitExceeded("utf16 encode output limit exceeded"))
+			}
+			dst.Reserve(add)
+			continue
+		}
+		if st.status == U16_LIMIT {
+			return .Err(EncodingError.LimitExceeded("utf16 encode output limit exceeded"))
+		}
+		if st.status == U16_UTF8_TRUNC {
+			return .Err(EncodingError.TruncatedSequence("utf8 input: truncated sequence"))
+		}
+		return .Err(EncodingError.InvalidSequence("utf8 input: invalid sequence"))
 	}
 	.Ok(written)
 }
 
 /// Encodes UTF-8 text into UTF-16 bytes, appending to `dst`.
 fun EncodeUtf16(text: String, bigEndian: Bool, mode: ErrorMode, dst: List[U8], maxOut: I64) -> I64 ! EncodingError {
-	let data = text.Bytes()
-	let n = data.Len()
-	var i: I64 = 0
-	var written: I64 = 0
-	for i < n {
-		let step = DecodeUtf8At(data, i, n)
-		let err = StepErr(step)
-		var cp: I64 = 0
-		if err != UTF8_OK {
-			match mode {
-				.Strict => {
-					if err == UTF8_TRUNCATED {
-						return .Err(EncodingError.TruncatedSequence("utf8 input: truncated sequence"))
-					}
-					return .Err(EncodingError.InvalidSequence("utf8 input: invalid sequence"))
-				}
-				.Replace => {
-					cp = 0xFFFD
-					i += 1
-				}
-			}
-		} else {
-			cp = StepCp(step)
-			i += StepLen(step)
-		}
-		if cp < 0x10000 {
-			if written + 2 > maxOut {
-				return .Err(EncodingError.LimitExceeded("utf16 encode output limit exceeded"))
-			}
-			PushUnit(dst, cp, bigEndian)
-			written += 2
-		} else {
-			if written + 4 > maxOut {
-				return .Err(EncodingError.LimitExceeded("utf16 encode output limit exceeded"))
-			}
-			let v = cp - 0x10000
-			PushUnit(dst, 0xD800 + (v >> 10), bigEndian)
-			PushUnit(dst, 0xDC00 + (v & 0x3FF), bigEndian)
-			written += 4
-		}
-	}
-	.Ok(written)
+	EncodeUtf16Bytes(text.Bytes(), bigEndian, mode, dst, maxOut)
 }

@@ -1,4 +1,7 @@
-//! UTF-8 scalar validation and emission helpers shared by all codecs.
+//! UTF-8 scalar validation, SIMD ASCII scanning, and raw-pointer emission helpers shared by all codecs.
+
+import core.bits
+import core.simd
 
 /// Error tag returned in the low two bits of a packed `Utf8Step`: valid scalar.
 const UTF8_OK: I64 = 0
@@ -22,23 +25,61 @@ fun Utf8Len(cp: I64) -> I64 {
 	4
 }
 
-/// Decodes one UTF-8 scalar starting at byte index `i`.
+/// Decodes one UTF-8 scalar starting at byte offset `i` from a pinned raw pointer.
 ///
 /// Returns a packed step `(cp << 8) | (len << 2) | err` where `err` is one of
 /// `UTF8_OK`, `UTF8_INVALID`, or `UTF8_TRUNCATED`.
 @NoGC
-fun DecodeUtf8At(data: Slice[U8], i: I64, n: I64) -> I64 {
-	if i >= n {
-		return (0 << 8) | (0 << 2) | UTF8_TRUNCATED
-	}
-	let b0 = data[i] as I64
-	if b0 < 0x80 {
-		return (b0 << 8) | (1 << 2) | UTF8_OK
-	}
-	if b0 < 0xC2 || b0 > 0xF4 {
-		return (0 << 8) | (0 << 2) | UTF8_INVALID
-	}
-	if b0 <= 0xDF {
+// SAFETY: caller pins all raw pointer parameters with valid bounds for the call duration.
+unsafe fun DecodeUtf8AtPtr(data: *U8, i: I64, n: I64) -> I64 {
+	// SAFETY: caller guarantees `data` has at least `n` readable bytes and `i >= 0`.
+	unsafe {
+		if i >= n {
+			return (0 << 8) | (0 << 2) | UTF8_TRUNCATED
+		}
+		let b0 = data[i] as I64
+		if b0 < 0x80 {
+			return (b0 << 8) | (1 << 2) | UTF8_OK
+		}
+		if b0 < 0xC2 || b0 > 0xF4 {
+			return (0 << 8) | (0 << 2) | UTF8_INVALID
+		}
+		if b0 <= 0xDF {
+			if i + 1 >= n {
+				return (0 << 8) | (0 << 2) | UTF8_TRUNCATED
+			}
+			let b1 = data[i + 1] as I64
+			if (b1 & 0xC0) != 0x80 {
+				return (0 << 8) | (0 << 2) | UTF8_INVALID
+			}
+			let cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+			return (cp << 8) | (2 << 2) | UTF8_OK
+		}
+		if b0 <= 0xEF {
+			if i + 1 >= n {
+				return (0 << 8) | (0 << 2) | UTF8_TRUNCATED
+			}
+			let b1 = data[i + 1] as I64
+			if (b1 & 0xC0) != 0x80 {
+				return (0 << 8) | (0 << 2) | UTF8_INVALID
+			}
+			if b0 == 0xE0 && b1 < 0xA0 {
+				return (0 << 8) | (0 << 2) | UTF8_INVALID
+			}
+			if b0 == 0xED && b1 > 0x9F {
+				return (0 << 8) | (0 << 2) | UTF8_INVALID
+			}
+			if i + 2 >= n {
+				return (0 << 8) | (0 << 2) | UTF8_TRUNCATED
+			}
+			let b2 = data[i + 2] as I64
+			if (b2 & 0xC0) != 0x80 {
+				return (0 << 8) | (0 << 2) | UTF8_INVALID
+			}
+			let cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+			return (cp << 8) | (3 << 2) | UTF8_OK
+		}
+		// b0 in 0xF0..0xF4
 		if i + 1 >= n {
 			return (0 << 8) | (0 << 2) | UTF8_TRUNCATED
 		}
@@ -46,21 +87,10 @@ fun DecodeUtf8At(data: Slice[U8], i: I64, n: I64) -> I64 {
 		if (b1 & 0xC0) != 0x80 {
 			return (0 << 8) | (0 << 2) | UTF8_INVALID
 		}
-		let cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
-		return (cp << 8) | (2 << 2) | UTF8_OK
-	}
-	if b0 <= 0xEF {
-		if i + 1 >= n {
-			return (0 << 8) | (0 << 2) | UTF8_TRUNCATED
-		}
-		let b1 = data[i + 1] as I64
-		if (b1 & 0xC0) != 0x80 {
+		if b0 == 0xF0 && b1 < 0x90 {
 			return (0 << 8) | (0 << 2) | UTF8_INVALID
 		}
-		if b0 == 0xE0 && b1 < 0xA0 {
-			return (0 << 8) | (0 << 2) | UTF8_INVALID
-		}
-		if b0 == 0xED && b1 > 0x9F {
+		if b0 == 0xF4 && b1 > 0x8F {
 			return (0 << 8) | (0 << 2) | UTF8_INVALID
 		}
 		if i + 2 >= n {
@@ -70,39 +100,32 @@ fun DecodeUtf8At(data: Slice[U8], i: I64, n: I64) -> I64 {
 		if (b2 & 0xC0) != 0x80 {
 			return (0 << 8) | (0 << 2) | UTF8_INVALID
 		}
-		let cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
-		return (cp << 8) | (3 << 2) | UTF8_OK
+		if i + 3 >= n {
+			return (0 << 8) | (0 << 2) | UTF8_TRUNCATED
+		}
+		let b3 = data[i + 3] as I64
+		if (b3 & 0xC0) != 0x80 {
+			return (0 << 8) | (0 << 2) | UTF8_INVALID
+		}
+		let cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+		(cp << 8) | (4 << 2) | UTF8_OK
 	}
-	// b0 in 0xF0..0xF4
-	if i + 1 >= n {
+}
+
+/// Decodes one UTF-8 scalar starting at byte index `i`.
+///
+/// Returns a packed step `(cp << 8) | (len << 2) | err` where `err` is one of
+/// `UTF8_OK`, `UTF8_INVALID`, or `UTF8_TRUNCATED`.
+@NoGC
+fun DecodeUtf8At(data: Slice[U8], i: I64, n: I64) -> I64 {
+	let bound = if n <= data.Len() { n } else { data.Len() }
+	if i < 0 || i >= bound {
 		return (0 << 8) | (0 << 2) | UTF8_TRUNCATED
 	}
-	let b1 = data[i + 1] as I64
-	if (b1 & 0xC0) != 0x80 {
-		return (0 << 8) | (0 << 2) | UTF8_INVALID
+	fixed (data) {
+		// SAFETY: `data` is pinned for the call and `bound <= data.Len()`.
+		unsafe DecodeUtf8AtPtr(data.AsPtr(), i, bound)
 	}
-	if b0 == 0xF0 && b1 < 0x90 {
-		return (0 << 8) | (0 << 2) | UTF8_INVALID
-	}
-	if b0 == 0xF4 && b1 > 0x8F {
-		return (0 << 8) | (0 << 2) | UTF8_INVALID
-	}
-	if i + 2 >= n {
-		return (0 << 8) | (0 << 2) | UTF8_TRUNCATED
-	}
-	let b2 = data[i + 2] as I64
-	if (b2 & 0xC0) != 0x80 {
-		return (0 << 8) | (0 << 2) | UTF8_INVALID
-	}
-	if i + 3 >= n {
-		return (0 << 8) | (0 << 2) | UTF8_TRUNCATED
-	}
-	let b3 = data[i + 3] as I64
-	if (b3 & 0xC0) != 0x80 {
-		return (0 << 8) | (0 << 2) | UTF8_INVALID
-	}
-	let cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
-	(cp << 8) | (4 << 2) | UTF8_OK
 }
 
 /// Extracts the Unicode scalar value from a packed step.
@@ -121,6 +144,108 @@ fun StepLen(step: I64) -> I64 {
 @NoGC
 fun StepErr(step: I64) -> I64 {
 	step & 3
+}
+
+/// Returns `true` if all `n` bytes at `src` are 7-bit ASCII (`< 0x80`), using 16-byte SIMD scans.
+@NoGC
+// SAFETY: caller pins all raw pointer parameters with valid bounds for the call duration.
+unsafe fun IsAllAsciiPtr(src: *U8, n: I64) -> Bool {
+	let hi = simd.U8x16.Splat(0x80u8)
+	let zero = simd.U8x16.Zero()
+	var i: I64 = 0
+	// SAFETY: caller guarantees `src` has `n` readable bytes; loop guards `i + 16 <= n` and `i < n`.
+	unsafe {
+		for i + 16 <= n {
+			let v = simd.U8x16.Load(src + i)
+			if (v & hi).EqMask(zero) != 0xFFFFu32 {
+				return false
+			}
+			i += 16
+		}
+		for i < n {
+			if src[i] >= 0x80u8 {
+				return false
+			}
+			i += 1
+		}
+	}
+	true
+}
+
+/// Copies a maximal ASCII prefix from `src + i` to `dst + outIdx` using 16-byte SIMD chunks
+/// plus a single overlapping store up to the first non-ASCII byte, returning bytes copied.
+@NoGC
+// SAFETY: caller pins all raw pointer parameters with valid bounds for the call duration.
+unsafe fun CopyAsciiSimdChunks(src: *U8, i: I64, n: I64, dst: *U8, outIdx: I64, outLim: I64) -> I64 {
+	let hi = simd.U8x16.Splat(0x80u8)
+	let zero = simd.U8x16.Zero()
+	var copied: I64 = 0
+	let remSrc = n - i
+	let remDst = outLim - outIdx
+	let maxCopy = if remSrc < remDst { remSrc } else { remDst }
+	// SAFETY: caller guarantees `src[i..n]` is readable and `dst[outIdx..outLim]` is writable;
+	// `copied + 16 <= maxCopy` bounds both 16-byte reads and writes within valid ranges.
+	unsafe {
+		for copied + 16 <= maxCopy {
+			let v = simd.U8x16.Load(src + i + copied)
+			let mask = (v & hi).EqMask(zero)
+			if mask == 0xFFFFu32 {
+				v.Store(dst + outIdx + copied)
+				copied += 16
+			} else {
+				let nonAsciiMask = ~mask & 0xFFFFu32
+				let k = bits.TrailingZeros32(nonAsciiMask)
+				if k > 0 {
+					v.Store(dst + outIdx + copied)
+					copied += k
+				}
+				break
+			}
+		}
+	}
+	copied
+}
+
+/// Writes UTF-8 encoding of scalar `cp` into `dst + off` (caller guarantees >= 4 bytes writable) and returns bytes written.
+@NoGC
+// SAFETY: caller pins all raw pointer parameters with valid bounds for the call duration.
+unsafe fun WriteUtf8Ptr(dst: *U8, off: I64, cp: I64) -> I64 {
+	// SAFETY: caller guarantees `dst[off..off+Utf8Len(cp)]` is writable.
+	unsafe {
+		if cp < 0x80 {
+			dst[off] = cp as U8
+			return 1
+		}
+		if cp < 0x800 {
+			dst[off] = (0xC0 | (cp >> 6)) as U8
+			dst[off + 1] = (0x80 | (cp & 0x3F)) as U8
+			return 2
+		}
+		if cp < 0x10000 {
+			dst[off] = (0xE0 | (cp >> 12)) as U8
+			dst[off + 1] = (0x80 | ((cp >> 6) & 0x3F)) as U8
+			dst[off + 2] = (0x80 | (cp & 0x3F)) as U8
+			return 3
+		}
+		dst[off] = (0xF0 | (cp >> 18)) as U8
+		dst[off + 1] = (0x80 | ((cp >> 12) & 0x3F)) as U8
+		dst[off + 2] = (0x80 | ((cp >> 6) & 0x3F)) as U8
+		dst[off + 3] = (0x80 | (cp & 0x3F)) as U8
+		4
+	}
+}
+
+/// Writes UTF-8 encoding of `U+FFFD` into `dst + off` (caller guarantees >= 3 bytes writable).
+@NoGC
+// SAFETY: caller pins all raw pointer parameters with valid bounds for the call duration.
+unsafe fun WriteFffdPtr(dst: *U8, off: I64) -> I64 {
+	// SAFETY: caller guarantees `dst[off..off+3]` is writable.
+	unsafe {
+		dst[off] = 0xEF as U8
+		dst[off + 1] = 0xBF as U8
+		dst[off + 2] = 0xBD as U8
+	}
+	3
 }
 
 /// Appends the UTF-8 encoding of Unicode scalar `cp` to `out`.
@@ -147,4 +272,28 @@ fun AppendFffd(out: List[U8]) {
 	out.Push(0xEF as U8)
 	out.Push(0xBF as U8)
 	out.Push(0xBD as U8)
+}
+
+/// Computes how many additional bytes to reserve in `dst` for a chunk without exceeding `maxOut`.
+@NoGC
+fun ChunkReserve(written: I64, maxOut: I64, remIn: I64, mult: I64) -> I64 {
+	let budget = maxOut - written
+	if budget <= 0 {
+		return 0
+	}
+	var want: I64 = 16
+	if remIn > 0 {
+		if remIn > (budget - 16) / mult {
+			want = budget
+		} else {
+			want = remIn * mult + 16
+		}
+	}
+	if want > budget {
+		want = budget
+	}
+	if want < 16 {
+		want = budget
+	}
+	want
 }

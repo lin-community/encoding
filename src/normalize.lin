@@ -1,61 +1,79 @@
-//! Unicode NFC / NFD normalization with algorithmic Hangul and static canonical tables.
+//! Unicode NFC / NFD normalization with SIMD ASCII fast path, O(1) BMP 2-stage tables,
+//! packed `(ccc << 21) | cp` buffers, and in-place composition.
 
-/// Returns the canonical combining class of `cp` (`0` for starters/unlisted code points).
+import core.mem
+
+/// Returns the canonical combining class of `cp` (`0` for starters/unlisted code points) using pinned O(1) BMP tables.
 @NoGC
-fun CccOf(cp: I64) -> I64 {
-	fixed (CCC_PACK) {
-		// SAFETY: CCC_PACK is pinned; binary search keeps mid strictly in 0..len.
-		unsafe {
-			let p = CCC_PACK.AsPtr()
-			var lo: I64 = 0
-			var hi: I64 = CCC_PACK.Len() - 1
-			for lo <= hi {
-				let mid = (lo + hi) >> 1
-				let v = p[mid] as U64
-				let mcp = (v >> (8 as U64)) as I64
-				if mcp == cp {
-					return (v & (0xFF as U64)) as I64
-				}
-				if mcp < cp {
-					lo = mid + 1
-				} else {
-					hi = mid - 1
-				}
+// SAFETY: caller pins all raw pointer parameters with valid bounds for the call duration.
+unsafe fun CccOfRaw(cccPage: *U16, cccData: *U8, cccSupp: *U32, cccSuppLen: I64, cp: I64) -> I64 {
+	if cp < 0x0300 {
+		return 0
+	}
+	// SAFETY: caller pins `cccPage[0..1024]`, `cccData`, and `cccSupp[0..cccSuppLen]`.
+	unsafe {
+		if cp <= 0xFFFF {
+			let baseOff = cccPage[cp >> 6] as I64
+			return cccData[baseOff + (cp & 63)] as I64
+		}
+		var lo: I64 = 0
+		var hi: I64 = cccSuppLen - 1
+		for lo <= hi {
+			let mid = (lo + hi) >> 1
+			let v = cccSupp[mid] as U64
+			let mcp = (v >> (8 as U64)) as I64
+			if mcp == cp {
+				return (v & (0xFF as U64)) as I64
+			}
+			if mcp < cp {
+				lo = mid + 1
+			} else {
+				hi = mid - 1
 			}
 		}
 	}
 	0
 }
 
-/// Finds the index of `cp` in the sorted full canonical decomposition table, or `-1`.
+/// Returns packed NFD metadata `(offset << 3) | count` into `NFD_VALS`, or `0` if `cp` has no canonical decomposition.
 @NoGC
-fun DecompIndex(cp: I64) -> I64 {
-	fixed (NFD_KEYS) {
-		// SAFETY: NFD_KEYS is pinned; binary search keeps mid strictly in 0..len.
-		unsafe {
-			let p = NFD_KEYS.AsPtr()
-			var lo: I64 = 0
-			var hi: I64 = NFD_KEYS.Len() - 1
-			for lo <= hi {
-				let mid = (lo + hi) >> 1
-				let mcp = p[mid] as I64
-				if mcp == cp {
-					return mid
-				}
-				if mcp < cp {
-					lo = mid + 1
-				} else {
-					hi = mid - 1
-				}
+// SAFETY: caller pins all raw pointer parameters with valid bounds for the call duration.
+unsafe fun DecompMetaRaw(nfdPage: *U16, nfdData: *U16, suppKeys: *U32, suppMeta: *U32, suppLen: I64, cp: I64) -> I64 {
+	if cp < 0x00C0 {
+		return 0
+	}
+	// SAFETY: caller pins `nfdPage[0..1024]`, `nfdData`, `suppKeys[0..suppLen]`, and `suppMeta[0..suppLen]`.
+	unsafe {
+		if cp <= 0xFFFF {
+			let baseOff = nfdPage[cp >> 6] as I64
+			return nfdData[baseOff + (cp & 63)] as I64
+		}
+		var lo: I64 = 0
+		var hi: I64 = suppLen - 1
+		for lo <= hi {
+			let mid = (lo + hi) >> 1
+			let mcp = suppKeys[mid] as I64
+			if mcp == cp {
+				return suppMeta[mid] as I64
+			}
+			if mcp < cp {
+				lo = mid + 1
+			} else {
+				hi = mid - 1
 			}
 		}
 	}
-	-1
+	0
 }
 
-/// Computes the canonical composition of `a` followed by `b`, or `-1` if none.
+/// Computes the canonical composition of `a` followed by `b` using pinned O(1) hash table, or `-1` if none.
 @NoGC
-fun ComposePair(a: I64, b: I64) -> I64 {
+// SAFETY: caller pins all raw pointer parameters with valid bounds for the call duration.
+unsafe fun ComposePairRaw(compHash: *U64, a: I64, b: I64) -> I64 {
+	// Every Hangul and non-Hangul second scalar in canonical composition is >= U+0300.
+	if b < 0x0300 {
+		return -1
+	}
 	if a >= 0x1100 && a <= 0x1112 && b >= 0x1161 && b <= 0x1175 {
 		let l = a - 0x1100
 		let v = b - 0x1161
@@ -64,235 +82,640 @@ fun ComposePair(a: I64, b: I64) -> I64 {
 	if a >= 0xAC00 && a <= 0xD7A3 && (a - 0xAC00) % 28 == 0 && b >= 0x11A8 && b <= 0x11C2 {
 		return a + (b - 0x11A7)
 	}
-	let au = a as U64
-	let bu = b as U64
-	let target = (au << (21 as U64)) | bu
-	fixed (COMP_PACK) {
-		// SAFETY: COMP_PACK is pinned; binary search keeps mid strictly in 0..len.
-		unsafe {
-			let p = COMP_PACK.AsPtr()
-			var lo: I64 = 0
-			var hi: I64 = COMP_PACK.Len() - 1
-			for lo <= hi {
-				let mid = (lo + hi) >> 1
-				let v = p[mid]
-				let key = v >> (21 as U64)
-				if key == target {
-					return (v & (0x1FFFFF as U64)) as I64
-				}
-				if key < target {
-					lo = mid + 1
-				} else {
-					hi = mid - 1
-				}
+	if (b >= 0x4E00 && b <= 0x9FFF) || (a >= 0x4E00 && a <= 0x9FFF) {
+		return -1
+	}
+	let target = ((a as U64) << (21 as U64)) | (b as U64)
+	let au = a as U32 * 2654435761u32
+	let bu = b as U32 * 40503u32
+	var h = (((au ^ bu) >> 11u32) & 2047u32) as I64
+	// SAFETY: caller pins `compHash[0..2048]` which has >50% empty (`0`) slots so probing always terminates.
+	unsafe {
+		for true {
+			let v = compHash[h]
+			if v == 0u64 {
+				return -1
 			}
+			if (v >> (21 as U64)) == target {
+				return (v & (0x1FFFFF as U64)) as I64
+			}
+			h = h + 1 & 2047
 		}
 	}
 	-1
 }
 
-/// Stable canonical ordering of the combining run `buf[from..to)`.
-fun SortCombiningRun(buf: List[U32], from: I64, to: I64) {
-	let len = to - from
-	if len <= 1 {
-		return
-	}
-	if len <= 24 {
+/// Stable canonical ordering of a small combining run `buf[from..to)` where entries are `(ccc << 21) | cp`.
+@NoGC
+// SAFETY: caller pins all raw pointer parameters with valid bounds for the call duration.
+unsafe fun SortCombiningSmallPacked(buf: *U32, from: I64, to: I64) {
+	// SAFETY: caller pins `buf[0..to]`; `j` stays in `from..to`.
+	unsafe {
 		var i = from + 1
 		for i < to {
 			let v = buf[i]
-			let c = CccOf(v as I64)
+			let c = v >> 21u32
 			var j = i
 			for j > from {
 				let pv = buf[j - 1]
-				let pc = CccOf(pv as I64)
-				if pc <= c {
+				if (pv >> 21u32) <= c {
 					break
 				}
-				buf.Set(j, pv)
+				buf[j] = pv
 				j -= 1
 			}
-			buf.Set(j, v)
+			buf[j] = v
 			i += 1
 		}
+	}
+}
+
+/// Stable canonical ordering of a large (> 24) combining run `buf[from..to)` using counting sort.
+fun SortCombiningLargePacked(buf: List[U32], from: I64, to: I64) {
+	let len = to - from
+	var counts: Array[I64, 256] = Array.Zero()
+	let tmp = List[U32].WithCapacity(len)
+	fixed (buf, tmp) {
+		// SAFETY: `buf` and `tmp` (capacity >= len) are pinned; `v >> 21` is in `0..255`.
+		unsafe {
+			let bp = buf.AsPtr()
+			let tp = tmp.AsPtr()
+			var i = from
+			for i < to {
+				let cc = (bp[i] >> 21u32) as I64
+				counts[cc] = counts[cc] + 1
+				i += 1
+			}
+			var sum: I64 = 0
+			var c: I64 = 0
+			for c < 256 {
+				let cnt = counts[c]
+				counts[c] = sum + cnt
+				sum += cnt
+				c += 1
+			}
+			i = to - 1
+			for i >= from {
+				let v = bp[i]
+				let cc = (v >> 21u32) as I64
+				let pos = counts[cc] - 1
+				counts[cc] = pos
+				tp[pos] = v
+				i -= 1
+			}
+			var k: I64 = 0
+			for k < len {
+				bp[from + k] = tp[k]
+				k += 1
+			}
+		}
+	}
+}
+
+/// Canonically reorders every maximal non-zero CCC run in `buf` (zero table lookups; CCC is packed in bits 21..28).
+fun CanonicalOrderPacked(buf: List[U32]) {
+	let len = buf.Len()
+	if len <= 1 {
 		return
 	}
-	let counts = List[I64].New()
-	var c: I64 = 0
-	for c < 256 {
-		counts.Push(0)
-		c += 1
-	}
-	var i = from
-	for i < to {
-		let cc = CccOf(buf[i] as I64)
-		counts.Set(cc, counts[cc] + 1)
-		i += 1
-	}
-	var sum: I64 = 0
-	c = 0
-	for c < 256 {
-		let n = counts[c]
-		counts.Set(c, sum + n)
-		sum += n
-		c += 1
-	}
-	let tmp = List[U32].WithCapacity(len)
-	var k: I64 = 0
-	for k < len {
-		tmp.Push(0 as U32)
-		k += 1
-	}
-	i = to - 1
-	for i >= from {
-		let v = buf[i]
-		let cc = CccOf(v as I64)
-		let pos = counts[cc] - 1
-		counts.Set(cc, pos)
-		tmp.Set(pos, v)
-		i -= 1
-	}
-	k = 0
-	for k < len {
-		buf.Set(from + k, tmp[k])
-		k += 1
-	}
-}
-
-/// Canonically reorders every maximal non-zero CCC run in `buf`.
-fun CanonicalOrder(buf: List[U32]) {
-	let len = buf.Len()
-	var runStart: I64 = 0
 	var i: I64 = 0
 	for i < len {
-		if CccOf(buf[i] as I64) == 0 {
-			SortCombiningRun(buf, runStart, i)
-			runStart = i + 1
+		var largeFrom: I64 = -1
+		var largeTo: I64 = -1
+		fixed (buf) {
+			// SAFETY: `buf` is pinned for the scan and small-run in-place sorts.
+			unsafe {
+				let bp = buf.AsPtr()
+				var runStart = i
+				var prevCcc: U32 = 0u32
+				var disordered = false
+				for i < len {
+					let cc = bp[i] >> 21u32
+					if cc == 0u32 {
+						if disordered {
+							if i - runStart <= 24 {
+								SortCombiningSmallPacked(bp, runStart, i)
+							} else {
+								largeFrom = runStart
+								largeTo = i
+								break
+							}
+						}
+						runStart = i + 1
+						prevCcc = 0u32
+						disordered = false
+					} else {
+						if cc < prevCcc {
+							disordered = true
+						}
+						prevCcc = cc
+					}
+					i += 1
+				}
+				if largeFrom < 0 && disordered {
+					if len - runStart <= 24 {
+						SortCombiningSmallPacked(bp, runStart, len)
+					} else {
+						largeFrom = runStart
+						largeTo = len
+					}
+				}
+			}
 		}
-		i += 1
+		if largeFrom >= 0 {
+			SortCombiningLargePacked(buf, largeFrom, largeTo)
+			i = largeTo + 1
+		}
 	}
-	SortCombiningRun(buf, runStart, len)
 }
 
-/// Decomposes UTF-8 `text` into canonically ordered code points.
-fun DecomposeToNfd(data: Slice[U8], maxOut: I64, buf: List[U32]) -> Unit ! EncodingError {
-	let n = data.Len()
-	var i: I64 = 0
-	for i < n {
-		let step = DecodeUtf8At(data, i, n)
-		let err = StepErr(step)
-		if err != UTF8_OK {
-			if err == UTF8_TRUNCATED {
-				return .Err(EncodingError.TruncatedSequence("utf8 input: truncated sequence"))
+const NORM_OK: I64 = 0
+const NORM_NEED_CAP: I64 = 1
+const NORM_LIMIT: I64 = 2
+const NORM_UTF8_INVALID: I64 = 3
+const NORM_UTF8_TRUNC: I64 = 4
+
+struct DecompState {
+	inIdx: I64
+	outLen: I64
+	needsOrder: Bool
+	status: I64
+}
+
+@NoGC
+// SAFETY: caller pins all raw pointer parameters with valid bounds for the call duration.
+unsafe fun DecomposeKernel(
+	src: *U8,
+	n: I64,
+	startIn: I64,
+	buf: *U32,
+	startOut: I64,
+	bufCap: I64,
+	maxOut: I64,
+	nfdPage: *U16,
+	nfdData: *U16,
+	suppKeys: *U32,
+	suppMeta: *U32,
+	suppLen: I64,
+	nfdVals: *U32,
+	cccPage: *U16,
+	cccData: *U8,
+	cccSupp: *U32,
+	cccSuppLen: I64,
+	prevCccInit: U32,
+	needsOrderInit: Bool,
+) -> DecompState {
+	let outLim = if bufCap < maxOut { bufCap } else { maxOut }
+	var i = startIn
+	var w = startOut
+	var prevCcc = prevCccInit
+	var needsOrder = needsOrderInit
+	// SAFETY: caller pins all buffers and static Unicode tables; every write checks `w + need <= outLim`.
+	unsafe {
+		for i < n {
+			let b0 = src[i] as I64
+			if b0 < 0x80 {
+				if w + 1 > outLim {
+					if w + 1 > maxOut {
+						return DecompState{
+							inIdx: i
+							outLen: w
+							needsOrder: needsOrder
+							status: NORM_LIMIT
+						}
+					}
+					return DecompState{
+						inIdx: i
+						outLen: w
+						needsOrder: needsOrder
+						status: NORM_NEED_CAP
+					}
+				}
+				buf[w] = b0 as U32
+				w += 1
+				i += 1
+				prevCcc = 0u32
+				continue
 			}
-			return .Err(EncodingError.InvalidSequence("utf8 input: invalid sequence"))
-		}
-		let cp = StepCp(step)
-		i += StepLen(step)
-		if cp >= 0xAC00 && cp <= 0xD7A3 {
-			let s = cp - 0xAC00
-			let l = 0x1100 + s / 588
-			let v = 0x1161 + s % 588 / 28
-			let t = s % 28
-			buf.Push(l as U32)
-			buf.Push(v as U32)
-			if t > 0 {
-				buf.Push((0x11A7 + t) as U32)
+			let step = DecodeUtf8AtPtr(src, i, n)
+			let err = StepErr(step)
+			if err != UTF8_OK {
+				if err == UTF8_TRUNCATED {
+					return DecompState{
+						inIdx: i
+						outLen: w
+						needsOrder: needsOrder
+						status: NORM_UTF8_TRUNC
+					}
+				}
+				return DecompState{
+					inIdx: i
+					outLen: w
+					needsOrder: needsOrder
+					status: NORM_UTF8_INVALID
+				}
 			}
-		} else {
-			let idx = DecompIndex(cp)
-			if idx >= 0 {
-				let meta = NFD_META[idx] as I64
+			let cp = StepCp(step)
+			let adv = StepLen(step)
+			if cp >= 0xAC00 && cp <= 0xD7A3 {
+				let s = cp - 0xAC00
+				let t = s % 28
+				let need: I64 = if t > 0 { 3 } else { 2 }
+				if w + need > outLim {
+					if w + need > maxOut {
+						return DecompState{
+							inIdx: i
+							outLen: w
+							needsOrder: needsOrder
+							status: NORM_LIMIT
+						}
+					}
+					return DecompState{
+						inIdx: i
+						outLen: w
+						needsOrder: needsOrder
+						status: NORM_NEED_CAP
+					}
+				}
+				let l = 0x1100 + s / 588
+				let v = 0x1161 + s % 588 / 28
+				buf[w] = l as U32
+				buf[w + 1] = v as U32
+				if t > 0 {
+					buf[w + 2] = (0x11A7 + t) as U32
+				}
+				w += need
+				i += adv
+				prevCcc = 0u32
+				continue
+			}
+			let meta = DecompMetaRaw(nfdPage, nfdData, suppKeys, suppMeta, suppLen, cp)
+			if meta != 0 {
 				let count = meta & 7
 				let offset = meta >> 3
+				if w + count > outLim {
+					if w + count > maxOut {
+						return DecompState{
+							inIdx: i
+							outLen: w
+							needsOrder: needsOrder
+							status: NORM_LIMIT
+						}
+					}
+					return DecompState{
+						inIdx: i
+						outLen: w
+						needsOrder: needsOrder
+						status: NORM_NEED_CAP
+					}
+				}
 				var j: I64 = 0
 				for j < count {
-					buf.Push(NFD_VALS[offset + j])
+					let packed = nfdVals[offset + j]
+					let cc = packed >> 21u32
+					if cc != 0u32 && cc < prevCcc {
+						needsOrder = true
+					}
+					prevCcc = cc
+					buf[w] = packed
+					w += 1
 					j += 1
 				}
 			} else {
-				buf.Push(cp as U32)
+				if w + 1 > outLim {
+					if w + 1 > maxOut {
+						return DecompState{
+							inIdx: i
+							outLen: w
+							needsOrder: needsOrder
+							status: NORM_LIMIT
+						}
+					}
+					return DecompState{
+						inIdx: i
+						outLen: w
+						needsOrder: needsOrder
+						status: NORM_NEED_CAP
+					}
+				}
+				let cc = CccOfRaw(cccPage, cccData, cccSupp, cccSuppLen, cp) as U32
+				if cc != 0u32 && cc < prevCcc {
+					needsOrder = true
+				}
+				prevCcc = cc
+				buf[w] = (cc << 21u32) | (cp as U32)
+				w += 1
 			}
-		}
-		if buf.Len() > maxOut {
-			return .Err(EncodingError.LimitExceeded("normalization output limit exceeded"))
+			i += adv
 		}
 	}
-	.Ok(.())
+	DecompState{
+		inIdx: i
+		outLen: w
+		needsOrder: needsOrder
+		status: NORM_OK
+	}
 }
 
-/// Composes a canonically ordered NFD code point list into NFC.
-fun ComposeNfd(nfd: List[U32], maxOut: I64) -> List[U32] ! EncodingError {
-	let out = List[U32].WithCapacity(nfd.Len())
-	var starterIdx: I64 = -1
-	var lastCcc: I64 = 0
+/// Decomposes UTF-8 `data` into packed `(ccc << 21) | cp` entries in `buf`, returning whether reordering is needed.
+fun DecomposeToNfd(data: Slice[U8], maxOut: I64, var buf: List[U32]) -> Bool ! EncodingError {
+	let n = data.Len()
+	if n == 0 {
+		return .Ok(false)
+	}
 	var i: I64 = 0
-	let len = nfd.Len()
-	for i < len {
-		let ch = nfd[i] as I64
-		let ccc = CccOf(ch)
-		var composed: I64 = -1
-		if starterIdx >= 0 && (out.Len() == starterIdx + 1 || lastCcc < ccc) {
-			composed = ComposePair(out[starterIdx] as I64, ch)
-		}
-		if composed >= 0 {
-			out.Set(starterIdx, composed as U32)
-		} else {
-			out.Push(ch as U32)
-			if ccc == 0 {
-				starterIdx = out.Len() - 1
-				lastCcc = 0
-			} else {
-				lastCcc = ccc
+	var outLen: I64 = 0
+	var needsOrder = false
+	for i < n {
+		let spare = buf.Cap() - outLen
+		if spare < 8 && outLen < maxOut {
+			let add = ChunkReserve(outLen, maxOut, n - i, 2)
+			if add > 0 {
+				buf.Reserve(add)
 			}
 		}
-		if out.Len() > maxOut {
+		let bufCap = buf.Cap()
+		let prevCcc: U32 = if outLen > 0 {
+			buf[outLen - 1] >> 21u32
+		} else {
+			0u32
+		}
+		var st = DecompState{
+			inIdx: i
+			outLen: outLen
+			needsOrder: needsOrder
+			status: NORM_OK
+		}
+		fixed (data, buf, NFD_BMP_PAGE, NFD_BMP_DATA, NFD_SUPP_KEYS, NFD_SUPP_META, NFD_VALS, CCC_BMP_PAGE, CCC_BMP_DATA, CCC_SUPP) {
+			// SAFETY: `data`, `buf`, and all static Unicode tables are pinned for the call.
+			st = unsafe DecomposeKernel(
+				data.AsPtr(),
+				n,
+				i,
+				buf.AsPtr(),
+				outLen,
+				bufCap,
+				maxOut,
+				NFD_BMP_PAGE.AsPtr(),
+				NFD_BMP_DATA.AsPtr(),
+				NFD_SUPP_KEYS.AsPtr(),
+				NFD_SUPP_META.AsPtr(),
+				NFD_SUPP_KEYS.Len(),
+				NFD_VALS.AsPtr(),
+				CCC_BMP_PAGE.AsPtr(),
+				CCC_BMP_DATA.AsPtr(),
+				CCC_SUPP.AsPtr(),
+				CCC_SUPP.Len(),
+				prevCcc,
+				needsOrder,
+			)
+		}
+		i = st.inIdx
+		outLen = st.outLen
+		needsOrder = st.needsOrder
+		// SAFETY: `outLen <= bufCap` and every element `0..outLen` was initialized.
+		unsafe buf.SetLen(outLen)
+		if st.status == NORM_OK {
+			break
+		}
+		if st.status == NORM_NEED_CAP {
+			let add = ChunkReserve(outLen, maxOut, n - i, 2)
+			if add <= 0 {
+				return .Err(EncodingError.LimitExceeded("normalization output limit exceeded"))
+			}
+			buf.Reserve(add)
+			continue
+		}
+		if st.status == NORM_LIMIT {
 			return .Err(EncodingError.LimitExceeded("normalization output limit exceeded"))
 		}
-		i += 1
+		if st.status == NORM_UTF8_TRUNC {
+			return .Err(EncodingError.TruncatedSequence("utf8 input: truncated sequence"))
+		}
+		return .Err(EncodingError.InvalidSequence("utf8 input: invalid sequence"))
 	}
-	.Ok(out)
+	.Ok(needsOrder)
 }
 
-fun NormalizeImpl(text: String, compose: Bool, limits: EncodingLimits) -> String ! EncodingError {
-	if text.Len() > limits.maxInputBytes {
-		return .Err(EncodingError.LimitExceeded("normalization input limit exceeded"))
+/// Composes a canonically ordered packed `(ccc << 21) | cp` NFD list into NFC in-place (zero CCC lookups).
+fun ComposeNfdInPlace(var buf: List[U32]) {
+	let len = buf.Len()
+	if len <= 1 {
+		return
 	}
-	let data = text.Bytes()
-	let buf = List[U32].New()
-	match DecomposeToNfd(data, limits.maxOutputBytes, buf) {
-		.Ok(_) => {}
+	var outLen: I64 = 0
+	fixed (buf, COMP_HASH) {
+		// SAFETY: `buf` and `COMP_HASH` are pinned; write cursor `w` never exceeds read cursor `i`.
+		unsafe {
+			let bp = buf.AsPtr()
+			let chTbl = COMP_HASH.AsPtr()
+			var starterIdx: I64 = -1
+			var lastCcc: I64 = 0
+			var w: I64 = 0
+			var i: I64 = 0
+			for i < len {
+				let packed = bp[i]
+				let ch = (packed & 0x1FFFFFu32) as I64
+				let ccc = (packed >> 21u32) as I64
+				var composed: I64 = -1
+				if starterIdx >= 0 && (w == starterIdx + 1 || lastCcc < ccc) {
+					composed = ComposePairRaw(chTbl, (bp[starterIdx] & 0x1FFFFFu32) as I64, ch)
+				}
+				if composed >= 0 {
+					// All canonical composition outputs have CCC == 0.
+					bp[starterIdx] = composed as U32
+				} else {
+					bp[w] = packed
+					if ccc == 0 {
+						starterIdx = w
+						lastCcc = 0
+					} else {
+						lastCcc = ccc
+					}
+					w += 1
+				}
+				i += 1
+			}
+			outLen = w
+		}
+	}
+	// SAFETY: `outLen <= len == buf.Len() <= buf.Cap()`.
+	unsafe buf.SetLen(outLen)
+}
+
+/// Emits UTF-8 bytes for packed `(ccc << 21) | cp` scalars into `dst` (respecting `maxOut`).
+fun EmitUtf8CpsInto(cps: List[U32], dst: List[U8], maxOut: I64) -> I64 ! EncodingError {
+	let len = cps.Len()
+	if len == 0 {
+		return .Ok(0)
+	}
+	let base = dst.Len()
+	var i: I64 = 0
+	var written: I64 = 0
+	for i < len {
+		let spare = dst.Cap() - (base + written)
+		if spare < 16 && written < maxOut {
+			let add = ChunkReserve(written, maxOut, len - i, 3)
+			if add > 0 {
+				dst.Reserve(add)
+			}
+		}
+		let outCap = dst.Cap() - base
+		let outLim = if outCap < maxOut { outCap } else { maxOut }
+		var status: I64 = NORM_OK
+		fixed (cps, dst) {
+			// SAFETY: `cps` and `dst` are pinned; every write checks `w + need <= outLim <= outCap`.
+			unsafe {
+				let cpPtr = cps.AsPtr()
+				let outPtr = dst.AsPtr() + base
+				var w = written
+				for i < len {
+					let cp = (cpPtr[i] & 0x1FFFFFu32) as I64
+					if cp < 0x80 {
+						if w + 1 > outLim {
+							status = if w + 1 > maxOut {
+								NORM_LIMIT
+							} else {
+								NORM_NEED_CAP
+							}
+							break
+						}
+						outPtr[w] = cp as U8
+						w += 1
+						i += 1
+						continue
+					}
+					let need = Utf8Len(cp)
+					if w + need > outLim {
+						status = if w + need > maxOut {
+							NORM_LIMIT
+						} else {
+							NORM_NEED_CAP
+						}
+						break
+					}
+					w += WriteUtf8Ptr(outPtr, w, cp)
+					i += 1
+				}
+				written = w
+			}
+		}
+		// SAFETY: `base + written <= dst.Cap()` and all written bytes are initialized.
+		unsafe dst.SetLen(base + written)
+		if status == NORM_OK {
+			break
+		}
+		if status == NORM_NEED_CAP {
+			let add = ChunkReserve(written, maxOut, len - i, 4)
+			if add <= 0 {
+				return .Err(EncodingError.LimitExceeded("normalization output limit exceeded"))
+			}
+			dst.Reserve(add)
+			continue
+		}
+		return .Err(EncodingError.LimitExceeded("normalization output limit exceeded"))
+	}
+	.Ok(written)
+}
+
+fun NormalizeNonAsciiInto(
+	data: Slice[U8],
+	compose: Bool,
+	dst: List[U8],
+	limits: EncodingLimits,
+) -> I64 ! EncodingError {
+	let n = data.Len()
+	// Pre-size buffer generously (capped by maxOutputBytes) so common inputs never reallocate.
+	let wantBuf = if n > (limits.maxOutputBytes - 16) / 2 {
+		limits.maxOutputBytes
+	} else {
+		n * 2 + 16
+	}
+	var buf = List[U32].WithCapacity(wantBuf)
+	let needsOrder = match DecomposeToNfd(data, limits.maxOutputBytes, var buf) {
+		.Ok(v) => v
 		.Err(e) => {
 			return .Err(e)
 		}
 	}
-	CanonicalOrder(buf)
-	var finalCps = buf
-	if compose {
-		match ComposeNfd(buf, limits.maxOutputBytes) {
-			.Ok(v) => {
-				finalCps = v
-			}
-			.Err(e) => {
-				return .Err(e)
-			}
-		}
+	if needsOrder {
+		CanonicalOrderPacked(buf)
 	}
-	let out = List[U8].WithCapacity(text.Len() + 16)
-	var written: I64 = 0
-	var i: I64 = 0
-	let len = finalCps.Len()
-	for i < len {
-		let cp = finalCps[i] as I64
-		let need = Utf8Len(cp)
-		if written + need > limits.maxOutputBytes {
+	if compose {
+		ComposeNfdInPlace(var buf)
+	}
+	EmitUtf8CpsInto(buf, dst, limits.maxOutputBytes)
+}
+
+fun NormalizeIntoImpl(text: String, compose: Bool, dst: List[U8], limits: EncodingLimits) -> I64 ! EncodingError {
+	if limits.maxInputBytes < 0 || limits.maxOutputBytes < 0 {
+		return .Err(EncodingError.LimitExceeded("normalization: negative limit"))
+	}
+	let n = text.Len()
+	if n > limits.maxInputBytes {
+		return .Err(EncodingError.LimitExceeded("normalization input limit exceeded"))
+	}
+	if n == 0 {
+		return .Ok(0)
+	}
+	let data = text.Bytes()
+	var allAscii = false
+	fixed (data) {
+		// SAFETY: `data` is pinned with `n == data.Len()` readable bytes.
+		allAscii = unsafe IsAllAsciiPtr(data.AsPtr(), n)
+	}
+	if allAscii {
+		if n > limits.maxOutputBytes {
 			return .Err(EncodingError.LimitExceeded("normalization output limit exceeded"))
 		}
-		AppendUtf8(out, cp)
-		written += need
-		i += 1
+		let base = dst.Len()
+		if dst.Cap() - base < n {
+			dst.Reserve(n)
+		}
+		fixed (data, dst) {
+			// SAFETY: `data` has `n` readable bytes and `dst` has `n` writable bytes at `base`.
+			unsafe mem.Copy(dst.AsPtr() + base, data.AsPtr(), n)
+		}
+		// SAFETY: `base + n <= dst.Cap()` and all `n` bytes were copied.
+		unsafe dst.SetLen(base + n)
+		return .Ok(n)
 	}
-	.Ok(String.FromBytes(out))
+	NormalizeNonAsciiInto(data, compose, dst, limits)
+}
+
+fun NormalizeImpl(text: String, compose: Bool, limits: EncodingLimits) -> String ! EncodingError {
+	if limits.maxInputBytes < 0 || limits.maxOutputBytes < 0 {
+		return .Err(EncodingError.LimitExceeded("normalization: negative limit"))
+	}
+	let n = text.Len()
+	if n > limits.maxInputBytes {
+		return .Err(EncodingError.LimitExceeded("normalization input limit exceeded"))
+	}
+	if n == 0 {
+		return .Ok("")
+	}
+	let data = text.Bytes()
+	var allAscii = false
+	fixed (data) {
+		// SAFETY: `data` is pinned with `n == data.Len()` readable bytes.
+		allAscii = unsafe IsAllAsciiPtr(data.AsPtr(), n)
+	}
+	if allAscii {
+		if n > limits.maxOutputBytes {
+			return .Err(EncodingError.LimitExceeded("normalization output limit exceeded"))
+		}
+		return .Ok(text)
+	}
+	let capHint = if n > (limits.maxOutputBytes - 16) / 2 {
+		limits.maxOutputBytes
+	} else {
+		n * 2 + 16
+	}
+	let out = List[U8].WithCapacity(capHint)
+	match NormalizeNonAsciiInto(data, compose, out, limits) {
+		.Ok(_) => .Ok(String.FromBytes(out))
+		.Err(e) => .Err(e)
+	}
 }
 
 /// Normalizes `text` to Unicode Normalization Form D (canonical decomposition).
@@ -303,4 +726,24 @@ pub fun NormalizeNfd(text: String) -> String ! EncodingError {
 /// Normalizes `text` to Unicode Normalization Form C (canonical composition).
 pub fun NormalizeNfc(text: String) -> String ! EncodingError {
 	NormalizeImpl(text, true, EncodingLimits.Default())
+}
+
+/// Normalizes `text` to NFD, appending UTF-8 bytes to `dst` and returning bytes appended.
+pub fun NormalizeNfdInto(text: String, var dst: List[U8]) -> I64 ! EncodingError {
+	NormalizeIntoImpl(text, false, dst, EncodingLimits.Default())
+}
+
+/// Normalizes `text` to NFC, appending UTF-8 bytes to `dst` and returning bytes appended.
+pub fun NormalizeNfcInto(text: String, var dst: List[U8]) -> I64 ! EncodingError {
+	NormalizeIntoImpl(text, true, dst, EncodingLimits.Default())
+}
+
+/// Normalizes `text` to NFD into `dst` with explicit limits.
+pub fun NormalizeNfdIntoWithLimits(text: String, var dst: List[U8], limits: EncodingLimits) -> I64 ! EncodingError {
+	NormalizeIntoImpl(text, false, dst, limits)
+}
+
+/// Normalizes `text` to NFC into `dst` with explicit limits.
+pub fun NormalizeNfcIntoWithLimits(text: String, var dst: List[U8], limits: EncodingLimits) -> I64 ! EncodingError {
+	NormalizeIntoImpl(text, true, dst, limits)
 }

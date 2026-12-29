@@ -1,4 +1,4 @@
-//! ASCII, ISO-8859-1 (Latin-1), and Windows-1252 transcoding kernels.
+//! ASCII, ISO-8859-1 (Latin-1), and Windows-1252 SIMD + `@NoGC` transcoding kernels.
 
 /// Windows-1252 mapping for bytes `0x80..0x9F` (`0` marks an undefined byte).
 const CP1252_HI: Slice[U16] = [
@@ -32,7 +32,7 @@ fun Cp1252EncodeCp(cp: I64) -> I64 {
 	if cp >= 0xA0 && cp <= 0xFF {
 		return cp
 	}
-	if cp < 0x80 || cp > 0xFFFF {
+	if cp < 0x80 || cp > 0x2122 {
 		return -1
 	}
 	var i: I64 = 0
@@ -45,247 +45,726 @@ fun Cp1252EncodeCp(cp: I64) -> I64 {
 	-1
 }
 
+/// Kernel status codes for single-byte `@NoGC` chunk processors.
+const SB_OK: I64 = 0
+const SB_NEED_CAP: I64 = 1
+const SB_LIMIT: I64 = 2
+const SB_INVALID: I64 = 3
+const SB_TRUNCATED: I64 = 4
+const SB_UNMAPPABLE: I64 = 5
+
+struct SbState {
+	inIdx: I64
+	outIdx: I64
+	status: I64
+	badVal: I64
+}
+
+@NoGC
+// SAFETY: caller pins all raw pointer parameters with valid bounds for the call duration.
+unsafe fun DecodeAsciiKernel(
+	src: *U8,
+	n: I64,
+	startIn: I64,
+	dst: *U8,
+	startOut: I64,
+	outCap: I64,
+	maxOut: I64,
+	replace: Bool,
+) -> SbState {
+	let outLim = if outCap < maxOut { outCap } else { maxOut }
+	var i = startIn
+	var w = startOut
+	// SAFETY: caller pins `src[0..n]` and `dst[0..outCap]`, and `outLim <= outCap`.
+	unsafe {
+		for i < n {
+			let b = src[i] as I64
+			if b < 0x80 {
+				if i + 16 <= n && w + 16 <= outLim {
+					let copied = CopyAsciiSimdChunks(src, i, n, dst, w, outLim)
+					if copied > 0 {
+						i += copied
+						w += copied
+						continue
+					}
+				}
+				if w + 1 > outLim {
+					if w + 1 > maxOut {
+						return SbState{
+							inIdx: i
+							outIdx: w
+							status: SB_LIMIT
+							badVal: 0
+						}
+					}
+					return SbState{
+						inIdx: i
+						outIdx: w
+						status: SB_NEED_CAP
+						badVal: 0
+					}
+				}
+				dst[w] = b as U8
+				w += 1
+				i += 1
+			} else if !replace {
+				return SbState{
+					inIdx: i
+					outIdx: w
+					status: SB_INVALID
+					badVal: b
+				}
+			} else {
+				if w + 3 > outLim {
+					if w + 3 > maxOut {
+						return SbState{
+							inIdx: i
+							outIdx: w
+							status: SB_LIMIT
+							badVal: 0
+						}
+					}
+					return SbState{
+						inIdx: i
+						outIdx: w
+						status: SB_NEED_CAP
+						badVal: 0
+					}
+				}
+				w += WriteFffdPtr(dst, w)
+				i += 1
+			}
+		}
+	}
+	SbState{
+		inIdx: i
+		outIdx: w
+		status: SB_OK
+		badVal: 0
+	}
+}
+
 /// Decodes ASCII bytes into UTF-8, appending to `dst` (returns bytes appended).
 fun DecodeAscii(data: Slice[U8], mode: ErrorMode, dst: List[U8], maxOut: I64) -> I64 ! EncodingError {
 	let n = data.Len()
+	if n == 0 {
+		return .Ok(0)
+	}
+	let replace = match mode {
+		.Strict => false
+		.Replace => true
+	}
+	let base = dst.Len()
 	var i: I64 = 0
 	var written: I64 = 0
 	for i < n {
-		let b = data[i] as I64
-		if b < 0x80 {
-			if written + 1 > maxOut {
-				return .Err(EncodingError.LimitExceeded("ascii decode output limit exceeded"))
-			}
-			dst.Push(b as U8)
-			written += 1
-		} else {
-			match mode {
-				.Strict => {
-					return .Err(EncodingError.InvalidSequence("ascii: byte 0x" + b.ToString() + " is not 7-bit ASCII"))
-				}
-				.Replace => {
-					if written + 3 > maxOut {
-						return .Err(EncodingError.LimitExceeded("ascii decode output limit exceeded"))
-					}
-					AppendFffd(dst)
-					written += 3
-				}
+		let spare = dst.Cap() - (base + written)
+		if spare < 16 && written < maxOut {
+			let add = ChunkReserve(written, maxOut, n - i, 1)
+			if add > 0 {
+				dst.Reserve(add)
 			}
 		}
-		i += 1
+		let outCap = dst.Cap() - base
+		var st = SbState{
+			inIdx: i
+			outIdx: written
+			status: SB_OK
+			badVal: 0
+		}
+		fixed (data, dst) {
+			// SAFETY: `data` and `dst` are pinned; `outCap == dst.Cap() - base` bounds all writes.
+			st = unsafe DecodeAsciiKernel(data.AsPtr(), n, i, dst.AsPtr() + base, written, outCap, maxOut, replace)
+		}
+		i = st.inIdx
+		written = st.outIdx
+		// SAFETY: `written <= outCap`, so `base + written <= dst.Cap()` and all bytes were initialized.
+		unsafe dst.SetLen(base + written)
+		if st.status == SB_OK {
+			break
+		}
+		if st.status == SB_NEED_CAP {
+			let add = ChunkReserve(written, maxOut, n - i, 3)
+			if add <= 0 {
+				return .Err(EncodingError.LimitExceeded("ascii decode output limit exceeded"))
+			}
+			dst.Reserve(add)
+			continue
+		}
+		if st.status == SB_LIMIT {
+			return .Err(EncodingError.LimitExceeded("ascii decode output limit exceeded"))
+		}
+		return .Err(EncodingError.InvalidSequence("ascii: byte 0x" + st.badVal.ToString() + " is not 7-bit ASCII"))
 	}
 	.Ok(written)
+}
+
+@NoGC
+// SAFETY: caller pins all raw pointer parameters with valid bounds for the call duration.
+unsafe fun DecodeLatin1Kernel(
+	src: *U8,
+	n: I64,
+	startIn: I64,
+	dst: *U8,
+	startOut: I64,
+	outCap: I64,
+	maxOut: I64,
+) -> SbState {
+	let outLim = if outCap < maxOut { outCap } else { maxOut }
+	var i = startIn
+	var w = startOut
+	// SAFETY: caller pins `src[0..n]` and `dst[0..outCap]`, and `outLim <= outCap`.
+	unsafe {
+		for i < n {
+			let b = src[i] as I64
+			if b < 0x80 {
+				if i + 16 <= n && w + 16 <= outLim {
+					let copied = CopyAsciiSimdChunks(src, i, n, dst, w, outLim)
+					if copied > 0 {
+						i += copied
+						w += copied
+						continue
+					}
+				}
+				if w + 1 > outLim {
+					if w + 1 > maxOut {
+						return SbState{
+							inIdx: i
+							outIdx: w
+							status: SB_LIMIT
+							badVal: 0
+						}
+					}
+					return SbState{
+						inIdx: i
+						outIdx: w
+						status: SB_NEED_CAP
+						badVal: 0
+					}
+				}
+				dst[w] = b as U8
+				w += 1
+				i += 1
+			} else {
+				if w + 2 > outLim {
+					if w + 2 > maxOut {
+						return SbState{
+							inIdx: i
+							outIdx: w
+							status: SB_LIMIT
+							badVal: 0
+						}
+					}
+					return SbState{
+						inIdx: i
+						outIdx: w
+						status: SB_NEED_CAP
+						badVal: 0
+					}
+				}
+				dst[w] = (0xC0 | (b >> 6)) as U8
+				dst[w + 1] = (0x80 | (b & 0x3F)) as U8
+				w += 2
+				i += 1
+			}
+		}
+	}
+	SbState{
+		inIdx: i
+		outIdx: w
+		status: SB_OK
+		badVal: 0
+	}
 }
 
 /// Decodes Latin-1 bytes (`0x00..0xFF` -> same code point) into UTF-8, appending to `dst`.
 fun DecodeLatin1(data: Slice[U8], dst: List[U8], maxOut: I64) -> I64 ! EncodingError {
 	let n = data.Len()
+	if n == 0 {
+		return .Ok(0)
+	}
+	let base = dst.Len()
 	var i: I64 = 0
 	var written: I64 = 0
 	for i < n {
-		let cp = data[i] as I64
-		if cp < 0x80 {
-			if written + 1 > maxOut {
-				return .Err(EncodingError.LimitExceeded("latin1 decode output limit exceeded"))
+		let spare = dst.Cap() - (base + written)
+		if spare < 16 && written < maxOut {
+			let add = ChunkReserve(written, maxOut, n - i, 2)
+			if add > 0 {
+				dst.Reserve(add)
 			}
-			dst.Push(cp as U8)
-			written += 1
-		} else {
-			if written + 2 > maxOut {
-				return .Err(EncodingError.LimitExceeded("latin1 decode output limit exceeded"))
-			}
-			dst.Push((0xC0 | (cp >> 6)) as U8)
-			dst.Push((0x80 | (cp & 0x3F)) as U8)
-			written += 2
 		}
-		i += 1
+		let outCap = dst.Cap() - base
+		var st = SbState{
+			inIdx: i
+			outIdx: written
+			status: SB_OK
+			badVal: 0
+		}
+		fixed (data, dst) {
+			// SAFETY: `data` and `dst` are pinned; `outCap == dst.Cap() - base`.
+			st = unsafe DecodeLatin1Kernel(data.AsPtr(), n, i, dst.AsPtr() + base, written, outCap, maxOut)
+		}
+		i = st.inIdx
+		written = st.outIdx
+		// SAFETY: `base + written <= dst.Cap()` and all written bytes are initialized.
+		unsafe dst.SetLen(base + written)
+		if st.status == SB_OK {
+			break
+		}
+		if st.status == SB_NEED_CAP {
+			let add = ChunkReserve(written, maxOut, n - i, 2)
+			if add <= 0 {
+				return .Err(EncodingError.LimitExceeded("latin1 decode output limit exceeded"))
+			}
+			dst.Reserve(add)
+			continue
+		}
+		return .Err(EncodingError.LimitExceeded("latin1 decode output limit exceeded"))
 	}
 	.Ok(written)
+}
+
+@NoGC
+// SAFETY: caller pins all raw pointer parameters with valid bounds for the call duration.
+unsafe fun DecodeWindows1252Kernel(
+	src: *U8,
+	n: I64,
+	startIn: I64,
+	dst: *U8,
+	startOut: I64,
+	outCap: I64,
+	maxOut: I64,
+	hiTbl: *U16,
+	replace: Bool,
+) -> SbState {
+	let outLim = if outCap < maxOut { outCap } else { maxOut }
+	var i = startIn
+	var w = startOut
+	// SAFETY: caller pins `src[0..n]`, `dst[0..outCap]`, and `hiTbl[0..32]`.
+	unsafe {
+		for i < n {
+			let b = src[i] as I64
+			if b < 0x80 {
+				if i + 16 <= n && w + 16 <= outLim {
+					let copied = CopyAsciiSimdChunks(src, i, n, dst, w, outLim)
+					if copied > 0 {
+						i += copied
+						w += copied
+						continue
+					}
+				}
+				if w + 1 > outLim {
+					if w + 1 > maxOut {
+						return SbState{
+							inIdx: i
+							outIdx: w
+							status: SB_LIMIT
+							badVal: 0
+						}
+					}
+					return SbState{
+						inIdx: i
+						outIdx: w
+						status: SB_NEED_CAP
+						badVal: 0
+					}
+				}
+				dst[w] = b as U8
+				w += 1
+				i += 1
+				continue
+			}
+			var cp = b
+			if b < 0xA0 {
+				cp = hiTbl[b - 0x80] as I64
+				if cp == 0 {
+					if !replace {
+						return SbState{
+							inIdx: i
+							outIdx: w
+							status: SB_INVALID
+							badVal: b
+						}
+					}
+					if w + 3 > outLim {
+						if w + 3 > maxOut {
+							return SbState{
+								inIdx: i
+								outIdx: w
+								status: SB_LIMIT
+								badVal: 0
+							}
+						}
+						return SbState{
+							inIdx: i
+							outIdx: w
+							status: SB_NEED_CAP
+							badVal: 0
+						}
+					}
+					w += WriteFffdPtr(dst, w)
+					i += 1
+					continue
+				}
+			}
+			let need = Utf8Len(cp)
+			if w + need > outLim {
+				if w + need > maxOut {
+					return SbState{
+						inIdx: i
+						outIdx: w
+						status: SB_LIMIT
+						badVal: 0
+					}
+				}
+				return SbState{
+					inIdx: i
+					outIdx: w
+					status: SB_NEED_CAP
+					badVal: 0
+				}
+			}
+			w += WriteUtf8Ptr(dst, w, cp)
+			i += 1
+		}
+	}
+	SbState{
+		inIdx: i
+		outIdx: w
+		status: SB_OK
+		badVal: 0
+	}
 }
 
 /// Decodes Windows-1252 bytes into UTF-8, appending to `dst`.
 fun DecodeWindows1252(data: Slice[U8], mode: ErrorMode, dst: List[U8], maxOut: I64) -> I64 ! EncodingError {
 	let n = data.Len()
+	if n == 0 {
+		return .Ok(0)
+	}
+	let replace = match mode {
+		.Strict => false
+		.Replace => true
+	}
+	let base = dst.Len()
 	var i: I64 = 0
 	var written: I64 = 0
 	for i < n {
-		let cp = Cp1252DecodeByte(data[i] as I64)
-		if cp < 0 {
-			match mode {
-				.Strict => {
-					return .Err(EncodingError.InvalidSequence("windows-1252: undefined byte 0x" + (data[i] as I64).ToString()))
-				}
-				.Replace => {
-					if written + 3 > maxOut {
-						return .Err(EncodingError.LimitExceeded("windows-1252 decode output limit exceeded"))
-					}
-					AppendFffd(dst)
-					written += 3
-				}
+		let spare = dst.Cap() - (base + written)
+		if spare < 16 && written < maxOut {
+			let add = ChunkReserve(written, maxOut, n - i, 3)
+			if add > 0 {
+				dst.Reserve(add)
 			}
-		} else {
-			let need = Utf8Len(cp)
-			if written + need > maxOut {
+		}
+		let outCap = dst.Cap() - base
+		var st = SbState{
+			inIdx: i
+			outIdx: written
+			status: SB_OK
+			badVal: 0
+		}
+		fixed (data, dst, CP1252_HI) {
+			// SAFETY: `data`, `dst`, and `CP1252_HI` (32 entries) are pinned for the call.
+			st = unsafe DecodeWindows1252Kernel(
+				data.AsPtr(),
+				n,
+				i,
+				dst.AsPtr() + base,
+				written,
+				outCap,
+				maxOut,
+				CP1252_HI.AsPtr(),
+				replace,
+			)
+		}
+		i = st.inIdx
+		written = st.outIdx
+		// SAFETY: `base + written <= dst.Cap()` and all written bytes are initialized.
+		unsafe dst.SetLen(base + written)
+		if st.status == SB_OK {
+			break
+		}
+		if st.status == SB_NEED_CAP {
+			let add = ChunkReserve(written, maxOut, n - i, 3)
+			if add <= 0 {
 				return .Err(EncodingError.LimitExceeded("windows-1252 decode output limit exceeded"))
 			}
-			AppendUtf8(dst, cp)
-			written += need
+			dst.Reserve(add)
+			continue
 		}
-		i += 1
+		if st.status == SB_LIMIT {
+			return .Err(EncodingError.LimitExceeded("windows-1252 decode output limit exceeded"))
+		}
+		return .Err(EncodingError.InvalidSequence("windows-1252: undefined byte 0x" + st.badVal.ToString()))
 	}
 	.Ok(written)
+}
+
+@NoGC
+// SAFETY: caller pins all raw pointer parameters with valid bounds for the call duration.
+unsafe fun EncodeSingleByteKernel(
+	src: *U8,
+	n: I64,
+	startIn: I64,
+	dst: *U8,
+	startOut: I64,
+	outCap: I64,
+	maxOut: I64,
+	kind: I64,
+	hiTbl: *U16,
+	replace: Bool,
+) -> SbState {
+	// kind: 0 = ASCII, 1 = Latin-1, 2 = Windows-1252
+	let outLim = if outCap < maxOut { outCap } else { maxOut }
+	var i = startIn
+	var w = startOut
+	// SAFETY: caller pins `src[0..n]`, `dst[0..outCap]`, and `hiTbl[0..32]`.
+	unsafe {
+		for i < n {
+			let b0 = src[i] as I64
+			if b0 < 0x80 {
+				if i + 16 <= n && w + 16 <= outLim {
+					let copied = CopyAsciiSimdChunks(src, i, n, dst, w, outLim)
+					if copied > 0 {
+						i += copied
+						w += copied
+						continue
+					}
+				}
+				if w + 1 > outLim {
+					if w + 1 > maxOut {
+						return SbState{
+							inIdx: i
+							outIdx: w
+							status: SB_LIMIT
+							badVal: 0
+						}
+					}
+					return SbState{
+						inIdx: i
+						outIdx: w
+						status: SB_NEED_CAP
+						badVal: 0
+					}
+				}
+				dst[w] = b0 as U8
+				w += 1
+				i += 1
+				continue
+			}
+			let step = DecodeUtf8AtPtr(src, i, n)
+			let err = StepErr(step)
+			var cp: I64 = 0
+			var advance: I64 = 1
+			if err != UTF8_OK {
+				if !replace {
+					if err == UTF8_TRUNCATED {
+						return SbState{
+							inIdx: i
+							outIdx: w
+							status: SB_TRUNCATED
+							badVal: 0
+						}
+					}
+					return SbState{
+						inIdx: i
+						outIdx: w
+						status: SB_INVALID
+						badVal: 0
+					}
+				}
+				cp = 0xFFFD
+			} else {
+				cp = StepCp(step)
+				advance = StepLen(step)
+			}
+			var outByte: I64 = -1
+			if kind == 0 {
+				if cp < 0x80 {
+					outByte = cp
+				}
+			} else if kind == 1 {
+				if cp <= 0xFF {
+					outByte = cp
+				}
+			} else {
+				if cp < 0x80 || (cp >= 0xA0 && cp <= 0xFF) {
+					outByte = cp
+				} else if cp <= 0x2122 {
+					var k: I64 = 0
+					for k < 32 {
+						if hiTbl[k] as I64 == cp {
+							outByte = 0x80 + k
+							break
+						}
+						k += 1
+					}
+				}
+			}
+			if outByte >= 0 {
+				if w + 1 > outLim {
+					if w + 1 > maxOut {
+						return SbState{
+							inIdx: i
+							outIdx: w
+							status: SB_LIMIT
+							badVal: 0
+						}
+					}
+					return SbState{
+						inIdx: i
+						outIdx: w
+						status: SB_NEED_CAP
+						badVal: 0
+					}
+				}
+				dst[w] = outByte as U8
+				w += 1
+				i += advance
+			} else if !replace {
+				return SbState{
+					inIdx: i
+					outIdx: w
+					status: SB_UNMAPPABLE
+					badVal: cp
+				}
+			} else {
+				if w + 1 > outLim {
+					if w + 1 > maxOut {
+						return SbState{
+							inIdx: i
+							outIdx: w
+							status: SB_LIMIT
+							badVal: 0
+						}
+					}
+					return SbState{
+						inIdx: i
+						outIdx: w
+						status: SB_NEED_CAP
+						badVal: 0
+					}
+				}
+				dst[w] = 0x3F as U8
+				w += 1
+				i += advance
+			}
+		}
+	}
+	SbState{
+		inIdx: i
+		outIdx: w
+		status: SB_OK
+		badVal: 0
+	}
+}
+
+fun EncodeSingleByteBytes(
+	data: Slice[U8],
+	kind: I64,
+	label: String,
+	mode: ErrorMode,
+	dst: List[U8],
+	maxOut: I64,
+) -> I64 ! EncodingError {
+	let n = data.Len()
+	if n == 0 {
+		return .Ok(0)
+	}
+	let replace = match mode {
+		.Strict => false
+		.Replace => true
+	}
+	let base = dst.Len()
+	var i: I64 = 0
+	var written: I64 = 0
+	for i < n {
+		let spare = dst.Cap() - (base + written)
+		if spare < 16 && written < maxOut {
+			let add = ChunkReserve(written, maxOut, n - i, 1)
+			if add > 0 {
+				dst.Reserve(add)
+			}
+		}
+		let outCap = dst.Cap() - base
+		var st = SbState{
+			inIdx: i
+			outIdx: written
+			status: SB_OK
+			badVal: 0
+		}
+		fixed (data, dst, CP1252_HI) {
+			// SAFETY: `data`, `dst`, and `CP1252_HI` (32 entries) are pinned for the call.
+			st = unsafe EncodeSingleByteKernel(
+				data.AsPtr(),
+				n,
+				i,
+				dst.AsPtr() + base,
+				written,
+				outCap,
+				maxOut,
+				kind,
+				CP1252_HI.AsPtr(),
+				replace,
+			)
+		}
+		i = st.inIdx
+		written = st.outIdx
+		// SAFETY: `base + written <= dst.Cap()` and all written bytes are initialized.
+		unsafe dst.SetLen(base + written)
+		if st.status == SB_OK {
+			break
+		}
+		if st.status == SB_NEED_CAP {
+			let add = ChunkReserve(written, maxOut, n - i, 1)
+			if add <= 0 {
+				return .Err(EncodingError.LimitExceeded(label + " encode output limit exceeded"))
+			}
+			dst.Reserve(add)
+			continue
+		}
+		if st.status == SB_LIMIT {
+			return .Err(EncodingError.LimitExceeded(label + " encode output limit exceeded"))
+		}
+		if st.status == SB_TRUNCATED {
+			return .Err(EncodingError.TruncatedSequence("utf8 input: truncated sequence"))
+		}
+		if st.status == SB_INVALID {
+			return .Err(EncodingError.InvalidSequence("utf8 input: invalid sequence"))
+		}
+		return .Err(EncodingError.UnmappableChar(label + ": U+" + st.badVal.ToString() + " is unmappable"))
+	}
+	.Ok(written)
+}
+
+/// Encodes UTF-8 bytes as ASCII bytes, appending to `dst`.
+fun EncodeAsciiBytes(data: Slice[U8], mode: ErrorMode, dst: List[U8], maxOut: I64) -> I64 ! EncodingError {
+	EncodeSingleByteBytes(data, 0, "ascii", mode, dst, maxOut)
+}
+
+/// Encodes UTF-8 bytes as Latin-1 bytes, appending to `dst`.
+fun EncodeLatin1Bytes(data: Slice[U8], mode: ErrorMode, dst: List[U8], maxOut: I64) -> I64 ! EncodingError {
+	EncodeSingleByteBytes(data, 1, "latin1", mode, dst, maxOut)
+}
+
+/// Encodes UTF-8 bytes as Windows-1252 bytes, appending to `dst`.
+fun EncodeWindows1252Bytes(data: Slice[U8], mode: ErrorMode, dst: List[U8], maxOut: I64) -> I64 ! EncodingError {
+	EncodeSingleByteBytes(data, 2, "windows-1252", mode, dst, maxOut)
 }
 
 /// Encodes UTF-8 text as ASCII bytes, appending to `dst`.
 fun EncodeAscii(text: String, mode: ErrorMode, dst: List[U8], maxOut: I64) -> I64 ! EncodingError {
-	let data = text.Bytes()
-	let n = data.Len()
-	var i: I64 = 0
-	var written: I64 = 0
-	for i < n {
-		let step = DecodeUtf8At(data, i, n)
-		let err = StepErr(step)
-		var cp: I64 = 0
-		if err != UTF8_OK {
-			match mode {
-				.Strict => {
-					if err == UTF8_TRUNCATED {
-						return .Err(EncodingError.TruncatedSequence("utf8 input: truncated sequence"))
-					}
-					return .Err(EncodingError.InvalidSequence("utf8 input: invalid sequence"))
-				}
-				.Replace => {
-					cp = 0xFFFD
-					i += 1
-				}
-			}
-		} else {
-			cp = StepCp(step)
-			i += StepLen(step)
-		}
-		if cp < 0x80 {
-			if written + 1 > maxOut {
-				return .Err(EncodingError.LimitExceeded("ascii encode output limit exceeded"))
-			}
-			dst.Push(cp as U8)
-			written += 1
-		} else {
-			match mode {
-				.Strict => {
-					return .Err(EncodingError.UnmappableChar("ascii: U+" + cp.ToString() + " is unmappable"))
-				}
-				.Replace => {
-					if written + 1 > maxOut {
-						return .Err(EncodingError.LimitExceeded("ascii encode output limit exceeded"))
-					}
-					dst.Push(0x3F as U8)
-					written += 1
-				}
-			}
-		}
-	}
-	.Ok(written)
+	EncodeAsciiBytes(text.Bytes(), mode, dst, maxOut)
 }
 
 /// Encodes UTF-8 text as Latin-1 bytes, appending to `dst`.
 fun EncodeLatin1(text: String, mode: ErrorMode, dst: List[U8], maxOut: I64) -> I64 ! EncodingError {
-	let data = text.Bytes()
-	let n = data.Len()
-	var i: I64 = 0
-	var written: I64 = 0
-	for i < n {
-		let step = DecodeUtf8At(data, i, n)
-		let err = StepErr(step)
-		var cp: I64 = 0
-		if err != UTF8_OK {
-			match mode {
-				.Strict => {
-					if err == UTF8_TRUNCATED {
-						return .Err(EncodingError.TruncatedSequence("utf8 input: truncated sequence"))
-					}
-					return .Err(EncodingError.InvalidSequence("utf8 input: invalid sequence"))
-				}
-				.Replace => {
-					cp = 0xFFFD
-					i += 1
-				}
-			}
-		} else {
-			cp = StepCp(step)
-			i += StepLen(step)
-		}
-		if cp <= 0xFF {
-			if written + 1 > maxOut {
-				return .Err(EncodingError.LimitExceeded("latin1 encode output limit exceeded"))
-			}
-			dst.Push(cp as U8)
-			written += 1
-		} else {
-			match mode {
-				.Strict => {
-					return .Err(EncodingError.UnmappableChar("latin1: U+" + cp.ToString() + " is unmappable"))
-				}
-				.Replace => {
-					if written + 1 > maxOut {
-						return .Err(EncodingError.LimitExceeded("latin1 encode output limit exceeded"))
-					}
-					dst.Push(0x3F as U8)
-					written += 1
-				}
-			}
-		}
-	}
-	.Ok(written)
+	EncodeLatin1Bytes(text.Bytes(), mode, dst, maxOut)
 }
 
 /// Encodes UTF-8 text as Windows-1252 bytes, appending to `dst`.
 fun EncodeWindows1252(text: String, mode: ErrorMode, dst: List[U8], maxOut: I64) -> I64 ! EncodingError {
-	let data = text.Bytes()
-	let n = data.Len()
-	var i: I64 = 0
-	var written: I64 = 0
-	for i < n {
-		let step = DecodeUtf8At(data, i, n)
-		let err = StepErr(step)
-		var cp: I64 = 0
-		if err != UTF8_OK {
-			match mode {
-				.Strict => {
-					if err == UTF8_TRUNCATED {
-						return .Err(EncodingError.TruncatedSequence("utf8 input: truncated sequence"))
-					}
-					return .Err(EncodingError.InvalidSequence("utf8 input: invalid sequence"))
-				}
-				.Replace => {
-					cp = 0xFFFD
-					i += 1
-				}
-			}
-		} else {
-			cp = StepCp(step)
-			i += StepLen(step)
-		}
-		let b = Cp1252EncodeCp(cp)
-		if b >= 0 {
-			if written + 1 > maxOut {
-				return .Err(EncodingError.LimitExceeded("windows-1252 encode output limit exceeded"))
-			}
-			dst.Push(b as U8)
-			written += 1
-		} else {
-			match mode {
-				.Strict => {
-					return .Err(EncodingError.UnmappableChar("windows-1252: U+" + cp.ToString() + " is unmappable"))
-				}
-				.Replace => {
-					if written + 1 > maxOut {
-						return .Err(EncodingError.LimitExceeded("windows-1252 encode output limit exceeded"))
-					}
-					dst.Push(0x3F as U8)
-					written += 1
-				}
-			}
-		}
-	}
-	.Ok(written)
+	EncodeWindows1252Bytes(text.Bytes(), mode, dst, maxOut)
 }

@@ -156,19 +156,54 @@ pub fun EncodeIntoWithLimits(
 	dst: List[U8],
 	limits: EncodingLimits,
 ) -> I64 ! EncodingError {
+	EncodeSliceIntoWithLimits(charset, text.Bytes(), mode, dst, limits)
+}
+
+/// Encodes UTF-8 byte slice `utf8` into `charset` bytes using default limits.
+pub fun EncodeSlice(charset: Charset, utf8: Slice[U8], mode: ErrorMode) -> List[U8] ! EncodingError {
+	EncodeSliceWithLimits(charset, utf8, mode, EncodingLimits.Default())
+}
+
+/// Encodes UTF-8 byte slice `utf8` into `charset` bytes with explicit limits.
+pub fun EncodeSliceWithLimits(
+	charset: Charset,
+	utf8: Slice[U8],
+	mode: ErrorMode,
+	limits: EncodingLimits,
+) -> List[U8] ! EncodingError {
+	let out = List[U8].WithCapacity(EncodeCapHint(charset, utf8.Len(), limits.maxOutputBytes))
+	match EncodeSliceIntoWithLimits(charset, utf8, mode, out, limits) {
+		.Ok(_) => .Ok(out)
+		.Err(e) => .Err(e)
+	}
+}
+
+/// Encodes UTF-8 byte slice `utf8` into `charset`, appending bytes to `dst` and returning bytes appended.
+pub fun EncodeSliceInto(charset: Charset, utf8: Slice[U8], mode: ErrorMode, var dst: List[U8]) -> I64 ! EncodingError {
+	EncodeSliceIntoWithLimits(charset, utf8, mode, dst, EncodingLimits.Default())
+}
+
+/// Encodes UTF-8 byte slice `utf8` into `charset` into `dst` with explicit limits.
+pub fun EncodeSliceIntoWithLimits(
+	charset: Charset,
+	utf8: Slice[U8],
+	mode: ErrorMode,
+	dst: List[U8],
+	limits: EncodingLimits,
+) -> I64 ! EncodingError {
 	if limits.maxInputBytes < 0 || limits.maxOutputBytes < 0 {
 		return .Err(EncodingError.LimitExceeded("encoding: negative limit"))
 	}
-	if text.Len() > limits.maxInputBytes {
+	if utf8.Len() > limits.maxInputBytes {
 		return .Err(EncodingError.LimitExceeded("encoding: input exceeds maxInputBytes"))
 	}
 	match charset {
-		.Ascii => EncodeAscii(text, mode, dst, limits.maxOutputBytes)
-		.Latin1 => EncodeLatin1(text, mode, dst, limits.maxOutputBytes)
-		.Windows1252 => EncodeWindows1252(text, mode, dst, limits.maxOutputBytes)
-		.Utf16Le => EncodeUtf16(text, false, mode, dst, limits.maxOutputBytes)
-		.Utf16Be => EncodeUtf16(text, true, mode, dst, limits.maxOutputBytes)
-		.Gbk => EncodeGbk(text, mode, dst, limits.maxOutputBytes)
-		.Gb18030 => EncodeGb18030(text, mode, dst, limits.maxOutputBytes)
+		.Ascii => EncodeAsciiBytes(utf8, mode, dst, limits.maxOutputBytes)
+		.Latin1 => EncodeLatin1Bytes(utf8, mode, dst, limits.maxOutputBytes)
+		.Windows1252 => EncodeWindows1252Bytes(utf8, mode, dst, limits.maxOutputBytes)
+		.Utf16Le => EncodeUtf16Bytes(utf8, false, mode, dst, limits.maxOutputBytes)
+		.Utf16Be => EncodeUtf16Bytes(utf8, true, mode, dst, limits.maxOutputBytes)
+		.Gbk => EncodeGbkBytes(utf8, mode, dst, limits.maxOutputBytes)
+		.Gb18030 => EncodeGb18030Bytes(utf8, mode, dst, limits.maxOutputBytes)
 	}
 }

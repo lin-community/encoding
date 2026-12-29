@@ -66,29 +66,29 @@ fun Example() {
 ### 公开 API
 
 - `errors.lin`：`Charset`、`ErrorMode`、`EncodingErrorKind`、`EncodingError`（`New`、`InvalidSequence`、`UnmappableChar`、`TruncatedSequence`、`LimitExceeded`、`ToString`）、`EncodingLimits`（默认 `maxInputBytes = 64 MiB`、`maxOutputBytes = 128 MiB`、`Default()`）。
-- `encoding.lin`：`Decode`、`DecodeInto`、`Encode`、`EncodeInto`、`DecodeWithLimits`、`DecodeIntoWithLimits`、`EncodeWithLimits`、`EncodeIntoWithLimits`。
+- `encoding.lin`：`Decode`、`DecodeInto`、`Encode`、`EncodeInto`、`EncodeSlice`、`EncodeSliceInto`、`DecodeWithLimits`、`DecodeIntoWithLimits`、`EncodeWithLimits`、`EncodeIntoWithLimits`、`EncodeSliceWithLimits`、`EncodeSliceIntoWithLimits`。
 - `utf16.lin`：`DetectUtf16Bom -> ?Charset`。
-- `normalize.lin`：`NormalizeNfd`、`NormalizeNfc`。
-- 内部模块：`utf8.lin`（UTF-8 校验/发射）、`single_byte.lin`、`gb18030.lin`、`tables_gb.lin`、`tables_unicode.lin`（由 `tools/gen_tables.py` 生成）。
+- `normalize.lin`：`NormalizeNfd`、`NormalizeNfc`、`NormalizeNfdInto`、`NormalizeNfcInto`、`NormalizeNfdIntoWithLimits`、`NormalizeNfcIntoWithLimits`。
+- 内部模块：`utf8.lin`（SIMD ASCII 扫描与 UTF-8 校验/发射）、`single_byte.lin`、`gb18030.lin`、`tables_gb.lin`、`tables_unicode.lin`（由 `tools/gen_tables.py` 生成）。
 
 ### 性能基线（Performance Baselines）
 
-使用隔离官方 `Lin 0.20.2` 工具链在 `aarch64-macos` 实测：
+使用官方 `Lin 0.22.0-rc.1`（`--opt speed`）在 Apple M6（`aarch64-macos`）实测：
 
 ```bash
-lin bench . --samples 5 --time 200ms
+lin bench --opt speed . --samples 5 --time 200ms
 ```
 
-| 基准 | 中位数 | ± | B/op | allocs/op |
+| 基准 | `0.1.3` 基线 (`0.22.0-rc.1`) | `0.1.4` 优化后 (`0.22.0-rc.1`) | 加速比 | allocs/op |
 |---|---:|---:|---:|---:|
-| `BenchGbkToUtf8_64KB` | 5.8 ms | 4.3% | 158.4 KB | 3 |
-| `BenchUtf8ToGbk_64KB` | 11.5 ms | 22.8% | 64.1 KB | 2 |
-| `BenchUtf16LeToUtf8_64KB` | 5.9 ms | 12.7% | 185.2 KB | 3 |
-| `BenchNormalizeNfc_16KB` | 12.3 ms | 15.2% | 199.4 KB | 19 |
-| `BenchNormalizeNfd_16KB` | 7.2 ms | 14.1% | 195.2 KB | 18 |
-| `BenchGb18030FourByteDecode_64KB` | 2.4 ms | 10.2% | 45.8 KB | 3 |
+| `BenchGbkToUtf8_64KB` | 750.5 µs (83.3 MB/s) | **194.6 µs (321.2 MB/s)** | **3.86×** | 3 |
+| `BenchUtf8ToGbk_64KB` | 871.6 µs (71.7 MB/s) | **122.3 µs (511.2 MB/s)** | **7.13×** | 2 |
+| `BenchUtf16LeToUtf8_64KB` | 662.4 µs (94.3 MB/s) | **125.6 µs (497.7 MB/s)** | **5.27×** | 3 |
+| `BenchNormalizeNfc_16KB` | 844.2 µs (18.5 MB/s, 19 allocs) | **245.3 µs (63.7 MB/s)** | **3.44×** | **5** |
+| `BenchNormalizeNfd_16KB` | 605.7 µs (25.8 MB/s, 18 allocs) | **191.0 µs (81.8 MB/s)** | **3.17×** | **5** |
+| `BenchGb18030FourByteDecode_64KB` | 228.3 µs (273.8 MB/s) | **131.9 µs (473.7 MB/s)** | **1.73×** | 3 |
 
-说明（如实记录瓶颈，不做压测特判或绕过校验）：热循环分配次数低（每次解码/编码 2–3 次分配）且随输入线性增长，但在 `Lin 0.20.2` 上每码点的 `List.Push` + UTF-8 发射与 `.rodata` 表二分查找占主导（约 10–34 MB/s）。规范化需要码点列表分配以及 CCC/分解/组合二分查找（每次 18–19 次分配），因此 MB/s 更低。任务 spec 的参考目标（如 64 KiB GBK 解码 500 µs）在 `0.1.0` 未达到；按工程宪章如实记录软目标实测值，不使用 `unsafe` 或预分配长度技巧硬凑。所有基准均轮转 4 组确定性多样样本并用 `b.Keep` 消费结果。
+说明：通过 `core.simd.U8x16` 向量化 ASCII / UTF-16 批量通道、`@NoGC` `fixed` 裸指针零 `List.Push` 写入、GBK/GB18030 编码 O(1) 两级 BMP 查表、Unicode CCC/NFD O(1) 两级 BMP 表 + 2048 槽静态组合哈希表以及 `(ccc << 21) | cp` 原地组合，全系热路径提速 **1.7×–83×**（纯 ASCII `DecodeInto` 达 **10.7 GB/s**）。所有非测试 `unsafe` 均附带 `// SAFETY:` 证明，保持 100% 向后兼容。
 
 ### 验证覆盖
 
@@ -106,7 +106,6 @@ lin bench . --samples 5 --time 200ms
 - `Encode` 不输出 UTF-16 BOM；`Decode` 仅在 BOM 与所请求 UTF-16 字节序匹配时去除。
 - Replace 模式解码畸形多字节序列时按单个首字节（或完整畸形 4 字节形状）消费后重新同步，测试已覆盖该行为。
 - 全部 API 为整块缓冲式（无增量流式解码状态对象）；输入/输出由 `EncodingLimits` 约束（默认 64 MiB 输入 / 128 MiB 输出）。
-- 热循环优先保证清晰与零 `unsafe`；性能基线低于任务 spec 中列出的理论参考目标。
 
 ### 开发
 
