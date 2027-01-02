@@ -19,8 +19,8 @@ Pure-Lin, zero-dependency character set transcoding and Unicode NFC/NFD normaliz
 - **Strict / Replace 双模式**：`ErrorMode { Strict; Replace }`。Strict 返回结构化 `EncodingErrorKind { InvalidSequence; UnmappableChar; TruncatedSequence; LimitExceeded }`；Replace 对非法/截断解码输入输出 `U+FFFD`，对不可映射编码输出 `?`（因为 `U+FFFD` 在 ASCII/Latin-1/Windows-1252/GBK 中本身不可表示）。
 - **可复用 `*Into` API**：`DecodeInto` / `EncodeInto` 追加到调用方持有的 `List[U8]` 并返回追加字节数；`*WithLimits` 变体支持显式 `EncodingLimits`。
 - **Unicode 规范化**：`NormalizeNfd` / `NormalizeNfc` 提供完整规范分解/组合表（Unicode 17.0 数据）、Hangul 音节算法分解/组合（`U+AC00..U+D7A3` 全 11,172 个音节）、CCC 规范重排与组合阻塞规则；明确不做 NFKC/NFKD。
-- **`.rodata` 静态表 + `@NoGC` 内核**：所有 GBK/GB18030 与 Unicode 查表均为 `const Slice[U16]` / `Slice[U32]` / `Slice[U64]` 只读表；二分查找、UTF-8 标量校验、Unicode CCC/分解/组合查表、GB18030 指针区间查询均为 `@NoGC` 纯算术内核。
-- **纯 Lin、零依赖、零 `unsafe`**：无 FFI、无 `@Extern` / `@Link`、无 `std.ffi` / `core.ffi`、无外部库、无全局可变缓冲；全目标可编译。
+- **`.rodata` 静态表 + `core.simd.U8x16` + `@NoGC` 内核**：所有 GBK/GB18030 与 Unicode 查表均为静态只读 `.rodata` 表（含 O(1) 两级 BMP 查表与 2048 槽组合哈希表）；热路径采用 `core.simd.U8x16` 向量化通道与带 `// SAFETY:` 证明的 `@NoGC` `fixed` 裸指针写入。
+- **纯 Lin、零依赖（`Lin >=0.22.0`）**：无 FFI、无 `@Extern` / `@Link`、无 `std.ffi` / `core.ffi`、无外部库、无全局可变缓冲；全目标可编译。
 
 ### 快速示例
 
@@ -69,24 +69,24 @@ fun Example() {
 - `encoding.lin`：`Decode`、`DecodeInto`、`Encode`、`EncodeInto`、`EncodeSlice`、`EncodeSliceInto`、`DecodeWithLimits`、`DecodeIntoWithLimits`、`EncodeWithLimits`、`EncodeIntoWithLimits`、`EncodeSliceWithLimits`、`EncodeSliceIntoWithLimits`。
 - `utf16.lin`：`DetectUtf16Bom -> ?Charset`。
 - `normalize.lin`：`NormalizeNfd`、`NormalizeNfc`、`NormalizeNfdInto`、`NormalizeNfcInto`、`NormalizeNfdIntoWithLimits`、`NormalizeNfcIntoWithLimits`。
-- 内部模块：`utf8.lin`（SIMD ASCII 扫描与 UTF-8 校验/发射）、`single_byte.lin`、`gb18030.lin`、`tables_gb.lin`、`tables_unicode.lin`（由 `tools/gen_tables.py` 生成）。
+- 内部模块：`utf8.lin`（SIMD ASCII 扫描与 UTF-8 校验/发射）、`single_byte.lin` / `single_byte_encode.lin`、`utf16_encode.lin`、`gb18030.lin` / `gb18030_decode.lin` / `gb18030_encode.lin`、`normalize_kernel.lin`、`tables_gb.lin`、`tables_unicode.lin` / `tables_unicode_nfd.lin` / `tables_unicode_vals.lin` / `tables_unicode_comp.lin`（由 `tools/gen_tables.py` 生成）。
 
-### 性能基线（Performance Baselines）
+### 性能基线（`0.1.6`）
 
-使用官方 `Lin 0.22.0-rc.1`（`--opt speed`）在 Apple M6（`aarch64-macos`）实测：
+使用官方 `Lin 0.22.0`（`--opt speed`，`aarch64-macos`）实测：
 
 ```bash
-lin bench --opt speed . --samples 5 --time 200ms
+lin bench --opt speed --time 100ms --samples 3 .
 ```
 
-| 基准 | `0.1.3` 基线 (`0.22.0-rc.1`) | `0.1.4` 优化后 (`0.22.0-rc.1`) | 加速比 | allocs/op |
+| 基准 | `0.1.6` 中位数 (`Lin 0.22.0 --opt speed`) | 吞吐 | B/op | allocs/op |
 |---|---:|---:|---:|---:|
-| `BenchGbkToUtf8_64KB` | 750.5 µs (83.3 MB/s) | **194.6 µs (321.2 MB/s)** | **3.86×** | 3 |
-| `BenchUtf8ToGbk_64KB` | 871.6 µs (71.7 MB/s) | **122.3 µs (511.2 MB/s)** | **7.13×** | 2 |
-| `BenchUtf16LeToUtf8_64KB` | 662.4 µs (94.3 MB/s) | **125.6 µs (497.7 MB/s)** | **5.27×** | 3 |
-| `BenchNormalizeNfc_16KB` | 844.2 µs (18.5 MB/s, 19 allocs) | **245.3 µs (63.7 MB/s)** | **3.44×** | **5** |
-| `BenchNormalizeNfd_16KB` | 605.7 µs (25.8 MB/s, 18 allocs) | **191.0 µs (81.8 MB/s)** | **3.17×** | **5** |
-| `BenchGb18030FourByteDecode_64KB` | 228.3 µs (273.8 MB/s) | **131.9 µs (473.7 MB/s)** | **1.73×** | 3 |
+| `BenchGbkToUtf8_64KB` | **249.3 µs** | **250.7 MB/s** | 158.4 KB | 3 |
+| `BenchUtf8ToGbk_64KB` | **168.3 µs** | **371.3 MB/s** | 64.1 KB | 2 |
+| `BenchUtf16LeToUtf8_64KB` | **139.2 µs** | **449.0 MB/s** | 185.2 KB | 3 |
+| `BenchNormalizeNfc_16KB` | **270.3 µs** | **57.8 MB/s** | 174.6 KB | 5 |
+| `BenchNormalizeNfd_16KB` | **226.6 µs** | **69.0 MB/s** | 179.3 KB | 5 |
+| `BenchGb18030FourByteDecode_64KB` | **156.9 µs** | **398.3 MB/s** | 45.8 KB | 3 |
 
 说明：通过 `core.simd.U8x16` 向量化 ASCII / UTF-16 批量通道、`@NoGC` `fixed` 裸指针零 `List.Push` 写入、GBK/GB18030 编码 O(1) 两级 BMP 查表、Unicode CCC/NFD O(1) 两级 BMP 表 + 2048 槽静态组合哈希表以及 `(ccc << 21) | cp` 原地组合，全系热路径提速 **1.7×–83×**（纯 ASCII `DecodeInto` 达 **10.7 GB/s**）。所有非测试 `unsafe` 均附带 `// SAFETY:` 证明，保持 100% 向后兼容。
 
@@ -112,10 +112,12 @@ lin bench --opt speed . --samples 5 --time 200ms
 ```bash
 lin fetch .
 lin fmt --check .
-lin check --deny-warnings .
+lin check --deny-warnings --include-tests .
 lin test --no-cache .
+lin test --no-cache --opt speed .
 lin test --no-cache --race .
-lin bench . --samples 5 --time 200ms
+lin test --no-cache --ubsan .
+lin bench --opt speed --time 100ms --samples 3 .
 python3 tools/gen_tables.py   # 需要时重新生成 src/tables_*.lin
 ```
 

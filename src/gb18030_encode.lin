@@ -1,0 +1,227 @@
+//! GBK and GB18030 SIMD + `@NoGC` encoding kernels.
+
+@NoGC
+// SAFETY: caller pins all raw pointer parameters with valid bounds for the call duration.
+unsafe fun EncodeGbKernel(
+	src: *U8,
+	n: I64,
+	startIn: I64,
+	dst: *U8,
+	startOut: I64,
+	outCap: I64,
+	maxOut: I64,
+	isGbk: Bool,
+	replace: Bool,
+	encPage: *U8,
+	encData: *U8,
+	rStartCp: *U32,
+	rEndCp: *U32,
+	rStartPtr: *U32,
+	rCount: I64,
+) -> GbState {
+	let outLim = if outCap < maxOut { outCap } else { maxOut }
+	var i = startIn
+	var w = startOut
+	// SAFETY: caller pins all buffers and static encode tables; `cp >> 6` is in `0..1023` when `cp <= 0xFFFF`,
+	// and every entry in `encPage` points to a valid 64-entry block in `encData`.
+	unsafe {
+		for i < n {
+			let b0 = src[i] as I64
+			if b0 < 0x80 {
+				if i + 16 <= n && w + 16 <= outLim {
+					let copied = CopyAsciiSimdChunks(src, i, n, dst, w, outLim)
+					if copied > 0 {
+						i += copied
+						w += copied
+						continue
+					}
+				}
+				if w + 1 > outLim {
+					return GbOutState(i, w, 1, maxOut)
+				}
+				dst[w] = b0 as U8
+				w += 1
+				i += 1
+				continue
+			}
+			// Fast inline 3-byte BMP path (covers CJK, punctuation, fullwidth — 98%+ of Chinese text).
+			var cp: I64 = 0
+			var advance: I64 = 0
+			if b0 >= 0xE1 && b0 <= 0xEF && b0 != 0xED && i + 2 < n {
+				let b1 = src[i + 1] as I64
+				let b2 = src[i + 2] as I64
+				if ((b1 & 0xC0) | ((b2 & 0xC0) << 8)) == 0x8080 {
+					cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+					advance = 3
+				}
+			}
+			if advance == 0 {
+				let step = DecodeUtf8AtPtr(src, i, n)
+				let err = StepErr(step)
+				if err != UTF8_OK {
+					if !replace {
+						if err == UTF8_TRUNCATED {
+							return GbErrState(i, w, GB_UTF8_TRUNC, 0)
+						}
+						return GbErrState(i, w, GB_UTF8_INVALID, 0)
+					}
+					cp = 0xFFFD
+					advance = 1
+				} else {
+					cp = StepCp(step)
+					advance = StepLen(step)
+				}
+			}
+			// O(1) two-stage BMP lookup (bit 15 = GBK valid, bits 14..8 = lead - 0x81, bits 7..0 = trail).
+			if cp <= 0xFFFF {
+				let pageOff = (cp >> 6) << 1
+				let baseOff = (encPage[pageOff] as I64) | ((encPage[pageOff + 1] as I64) << 8)
+				let dataOff = (baseOff + (cp & 63)) << 1
+				let entry = (encData[dataOff] as I64) | ((encData[dataOff + 1] as I64) << 8)
+				if entry != 0 {
+					if !isGbk || (entry & 0x8000) != 0 {
+						if w + 2 > outLim {
+							return GbOutState(i, w, 2, maxOut)
+						}
+						dst[w] = (((entry >> 8) & 0x7F) + 0x81) as U8
+						dst[w + 1] = (entry & 0xFF) as U8
+						w += 2
+						i += advance
+						continue
+					}
+				}
+			}
+			if !isGbk {
+				let ptr = GbEncode4PtrRaw(rStartCp, rEndCp, rStartPtr, rCount, cp)
+				if ptr >= 0 {
+					if w + 4 > outLim {
+						return GbOutState(i, w, 4, maxOut)
+					}
+					var p = ptr
+					let d4 = p % 10 + 0x30
+					p = p / 10
+					let l3 = p % 126 + 0x81
+					p = p / 126
+					let d2 = p % 10 + 0x30
+					p = p / 10
+					let l1 = p + 0x81
+					dst[w] = l1 as U8
+					dst[w + 1] = d2 as U8
+					dst[w + 2] = l3 as U8
+					dst[w + 3] = d4 as U8
+					w += 4
+					i += advance
+					continue
+				}
+			}
+			if !replace {
+				return GbErrState(i, w, GB_UNMAPPABLE, cp)
+			}
+			if w + 1 > outLim {
+				return GbOutState(i, w, 1, maxOut)
+			}
+			dst[w] = 0x3F as U8
+			w += 1
+			i += advance
+		}
+	}
+	GbErrState(i, w, GB_OK, 0)
+}
+
+/// Encodes UTF-8 bytes as GBK bytes, appending to `dst`.
+fun EncodeGbkBytes(data: Slice[U8], mode: ErrorMode, dst: List[U8], maxOut: I64) -> I64 ! EncodingError {
+	EncodeGbImplBytes(data, true, mode, dst, maxOut)
+}
+
+/// Encodes UTF-8 bytes as GB18030 bytes, appending to `dst`.
+fun EncodeGb18030Bytes(data: Slice[U8], mode: ErrorMode, dst: List[U8], maxOut: I64) -> I64 ! EncodingError {
+	EncodeGbImplBytes(data, false, mode, dst, maxOut)
+}
+
+/// Encodes UTF-8 text as GBK bytes, appending to `dst`.
+fun EncodeGbk(text: String, mode: ErrorMode, dst: List[U8], maxOut: I64) -> I64 ! EncodingError {
+	EncodeGbImplBytes(text.Bytes(), true, mode, dst, maxOut)
+}
+
+/// Encodes UTF-8 text as GB18030 bytes, appending to `dst`.
+fun EncodeGb18030(text: String, mode: ErrorMode, dst: List[U8], maxOut: I64) -> I64 ! EncodingError {
+	EncodeGbImplBytes(text.Bytes(), false, mode, dst, maxOut)
+}
+
+fun EncodeGbImplBytes(
+	data: Slice[U8],
+	isGbk: Bool,
+	mode: ErrorMode,
+	dst: List[U8],
+	maxOut: I64,
+) -> I64 ! EncodingError {
+	let n = data.Len()
+	if n == 0 {
+		return .Ok(0)
+	}
+	let replace = match mode {
+		.Strict => false
+		.Replace => true
+	}
+	let base = dst.Len()
+	var i: I64 = 0
+	var written: I64 = 0
+	let mult: I64 = if isGbk { 1 } else { 2 }
+	for i < n {
+		let spare = dst.Cap() - (base + written)
+		if spare < 16 && written < maxOut {
+			let add = ChunkReserve(written, maxOut, n - i, mult)
+			if add > 0 {
+				dst.Reserve(add)
+			}
+		}
+		let outCap = dst.Cap() - base
+		var st = GbErrState(i, written, GB_OK, 0)
+		fixed (data, dst, GB_ENC_PAGE_LE, GB_ENC_DATA_LE, GBX_RANGE_START_CP, GBX_RANGE_END_CP, GBX_RANGE_START_PTR) {
+			// SAFETY: all input, output, and static encode tables are pinned for the call duration.
+			st = unsafe EncodeGbKernel(
+				data.AsPtr(),
+				n,
+				i,
+				dst.AsPtr() + base,
+				written,
+				outCap,
+				maxOut,
+				isGbk,
+				replace,
+				GB_ENC_PAGE_LE.AsPtr(),
+				GB_ENC_DATA_LE.AsPtr(),
+				GBX_RANGE_START_CP.AsPtr(),
+				GBX_RANGE_END_CP.AsPtr(),
+				GBX_RANGE_START_PTR.AsPtr(),
+				GBX_RANGE_COUNT,
+			)
+		}
+		i = st.inIdx
+		written = st.outIdx
+		// SAFETY: `base + written <= dst.Cap()` and all written bytes are initialized.
+		unsafe dst.SetLen(base + written)
+		if st.status == GB_OK {
+			break
+		}
+		if st.status == GB_NEED_CAP {
+			let add = ChunkReserve(written, maxOut, n - i, mult)
+			if add <= 0 {
+				return .Err(EncodingError.LimitExceeded("gb encode output limit exceeded"))
+			}
+			dst.Reserve(add)
+			continue
+		}
+		if st.status == GB_LIMIT {
+			return .Err(EncodingError.LimitExceeded("gb encode output limit exceeded"))
+		}
+		if st.status == GB_UTF8_TRUNC {
+			return .Err(EncodingError.TruncatedSequence("utf8 input: truncated sequence"))
+		}
+		if st.status == GB_UTF8_INVALID {
+			return .Err(EncodingError.InvalidSequence("utf8 input: invalid sequence"))
+		}
+		return .Err(EncodingError.UnmappableChar("gb: U+" + st.badVal.ToString() + " is unmappable"))
+	}
+	.Ok(written)
+}

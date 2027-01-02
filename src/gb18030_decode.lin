@@ -1,0 +1,289 @@
+//! GBK and GB18030 SIMD + `@NoGC` decoding kernels.
+
+@NoGC
+// SAFETY: caller pins all raw pointer parameters with valid bounds for the call duration.
+unsafe fun DecodeGbKernel(
+	src: *U8,
+	n: I64,
+	startIn: I64,
+	dst: *U8,
+	startOut: I64,
+	outCap: I64,
+	maxOut: I64,
+	isGbk: Bool,
+	replace: Bool,
+	decTbl: *U8,
+	validBits: *U8,
+	rStartCp: *U32,
+	rEndCp: *U32,
+	rStartPtr: *U32,
+	rCount: I64,
+) -> GbState {
+	let outLim = if outCap < maxOut { outCap } else { maxOut }
+	var i = startIn
+	var w = startOut
+	// SAFETY: caller pins all slices (`src[0..n]`, `dst[0..outCap]`, `decTbl[0..47880]`,
+	// `validBits[0..2993]`, and range tables `[0..rCount]`); every index is bounds-checked before deref.
+	unsafe {
+		for i < n {
+			let b = src[i] as I64
+			if b < 0x80 {
+				if i + 16 <= n && w + 16 <= outLim {
+					let copied = CopyAsciiSimdChunks(src, i, n, dst, w, outLim)
+					if copied > 0 {
+						i += copied
+						w += copied
+						continue
+					}
+				}
+				if w + 1 > outLim {
+					return GbOutState(i, w, 1, maxOut)
+				}
+				dst[w] = b as U8
+				w += 1
+				i += 1
+				continue
+			}
+			if b < 0x81 || b > 0xFE {
+				if !replace {
+					return GbErrState(i, w, GB_BAD_LEAD, b)
+				}
+				if w + 3 > outLim {
+					return GbOutState(i, w, 3, maxOut)
+				}
+				w += WriteFffdPtr(dst, w)
+				i += 1
+				continue
+			}
+			if i + 1 >= n {
+				if !replace {
+					return GbErrState(i, w, GB_TRUNC_2, 0)
+				}
+				if w + 3 > outLim {
+					return GbOutState(i, w, 3, maxOut)
+				}
+				w += WriteFffdPtr(dst, w)
+				i = n
+				continue
+			}
+			let b2 = src[i + 1] as I64
+			if !isGbk && b2 >= 0x30 && b2 <= 0x39 {
+				if i + 2 >= n {
+					if !replace {
+						return GbErrState(i, w, GB_TRUNC_4, 0)
+					}
+					if w + 3 > outLim {
+						return GbOutState(i, w, 3, maxOut)
+					}
+					w += WriteFffdPtr(dst, w)
+					i = n
+					continue
+				}
+				let b3 = src[i + 2] as I64
+				if b3 < 0x81 || b3 > 0xFE {
+					if !replace {
+						return GbErrState(i, w, GB_BAD_B3, b3)
+					}
+					if w + 3 > outLim {
+						return GbOutState(i, w, 3, maxOut)
+					}
+					w += WriteFffdPtr(dst, w)
+					i += 1
+					continue
+				}
+				if i + 3 >= n {
+					if !replace {
+						return GbErrState(i, w, GB_TRUNC_4, 0)
+					}
+					if w + 3 > outLim {
+						return GbOutState(i, w, 3, maxOut)
+					}
+					w += WriteFffdPtr(dst, w)
+					i = n
+					continue
+				}
+				let b4 = src[i + 3] as I64
+				if b4 < 0x30 || b4 > 0x39 {
+					if !replace {
+						return GbErrState(i, w, GB_BAD_B4, b4)
+					}
+					if w + 3 > outLim {
+						return GbOutState(i, w, 3, maxOut)
+					}
+					w += WriteFffdPtr(dst, w)
+					i += 1
+					continue
+				}
+				let ptr = ((b - 0x81) * 10 + (b2 - 0x30)) * 1260 + (b3 - 0x81) * 10 + (b4 - 0x30)
+				let cp = GbDecode4PtrRaw(rStartCp, rEndCp, rStartPtr, rCount, ptr)
+				if cp < 0 {
+					if !replace {
+						return GbErrState(i, w, GB_BAD_4PTR, 0)
+					}
+					if w + 3 > outLim {
+						return GbOutState(i, w, 3, maxOut)
+					}
+					w += WriteFffdPtr(dst, w)
+					i += 4
+					continue
+				}
+				let need = Utf8Len(cp)
+				if w + need > outLim {
+					return GbOutState(i, w, need, maxOut)
+				}
+				w += WriteUtf8Ptr(dst, w, cp)
+				i += 4
+				continue
+			}
+			let ti = GbTrailIndex(b2)
+			if ti < 0 {
+				if !replace {
+					return GbErrState(i, w, GB_BAD_TRAIL, b2)
+				}
+				if w + 3 > outLim {
+					return GbOutState(i, w, 3, maxOut)
+				}
+				w += WriteFffdPtr(dst, w)
+				i += 1
+				continue
+			}
+			let pos = (b - 0x81) * GB_TRAIL_COUNT + ti
+			if isGbk {
+				let bits = validBits[pos >> 3] as I64
+				if ((bits >> (pos & 7)) & 1) == 0 {
+					if !replace {
+						return GbErrState(i, w, GB_UNMAPPED_GBK, b)
+					}
+					if w + 3 > outLim {
+						return GbOutState(i, w, 3, maxOut)
+					}
+					w += WriteFffdPtr(dst, w)
+					i += 2
+					continue
+				}
+			}
+			let decOff = pos << 1
+			let cp = (decTbl[decOff] as I64) | ((decTbl[decOff + 1] as I64) << 8)
+			if cp >= 0x800 {
+				if w + 3 > outLim {
+					return GbOutState(i, w, 3, maxOut)
+				}
+				dst[w] = (0xE0 | (cp >> 12)) as U8
+				dst[w + 1] = (0x80 | ((cp >> 6) & 0x3F)) as U8
+				dst[w + 2] = (0x80 | (cp & 0x3F)) as U8
+				w += 3
+			} else if cp >= 0x80 {
+				if w + 2 > outLim {
+					return GbOutState(i, w, 2, maxOut)
+				}
+				dst[w] = (0xC0 | (cp >> 6)) as U8
+				dst[w + 1] = (0x80 | (cp & 0x3F)) as U8
+				w += 2
+			} else {
+				if w + 1 > outLim {
+					return GbOutState(i, w, 1, maxOut)
+				}
+				dst[w] = cp as U8
+				w += 1
+			}
+			i += 2
+		}
+	}
+	GbErrState(i, w, GB_OK, 0)
+}
+
+/// Decodes GBK bytes into UTF-8, appending to `dst`.
+fun DecodeGbk(data: Slice[U8], mode: ErrorMode, dst: List[U8], maxOut: I64) -> I64 ! EncodingError {
+	DecodeGbImpl(data, true, mode, dst, maxOut)
+}
+
+/// Decodes GB18030 bytes into UTF-8, appending to `dst`.
+fun DecodeGb18030(data: Slice[U8], mode: ErrorMode, dst: List[U8], maxOut: I64) -> I64 ! EncodingError {
+	DecodeGbImpl(data, false, mode, dst, maxOut)
+}
+
+fun DecodeGbImpl(data: Slice[U8], isGbk: Bool, mode: ErrorMode, dst: List[U8], maxOut: I64) -> I64 ! EncodingError {
+	let n = data.Len()
+	if n == 0 {
+		return .Ok(0)
+	}
+	let replace = match mode {
+		.Strict => false
+		.Replace => true
+	}
+	let base = dst.Len()
+	var i: I64 = 0
+	var written: I64 = 0
+	for i < n {
+		let spare = dst.Cap() - (base + written)
+		if spare < 16 && written < maxOut {
+			let add = ChunkReserve(written, maxOut, n - i, 2)
+			if add > 0 {
+				dst.Reserve(add)
+			}
+		}
+		let outCap = dst.Cap() - base
+		var st = GbErrState(i, written, GB_OK, 0)
+		fixed (data, dst, GB_DECODE_LE, GBK_VALID_BITS, GBX_RANGE_START_CP, GBX_RANGE_END_CP, GBX_RANGE_START_PTR) {
+			// SAFETY: all input, output, and static lookup tables are pinned for the duration of the call.
+			st = unsafe DecodeGbKernel(
+				data.AsPtr(),
+				n,
+				i,
+				dst.AsPtr() + base,
+				written,
+				outCap,
+				maxOut,
+				isGbk,
+				replace,
+				GB_DECODE_LE.AsPtr(),
+				GBK_VALID_BITS.AsPtr(),
+				GBX_RANGE_START_CP.AsPtr(),
+				GBX_RANGE_END_CP.AsPtr(),
+				GBX_RANGE_START_PTR.AsPtr(),
+				GBX_RANGE_COUNT,
+			)
+		}
+		i = st.inIdx
+		written = st.outIdx
+		// SAFETY: `base + written <= dst.Cap()` and all written bytes are initialized.
+		unsafe dst.SetLen(base + written)
+		if st.status == GB_OK {
+			break
+		}
+		if st.status == GB_NEED_CAP {
+			let add = ChunkReserve(written, maxOut, n - i, 2)
+			if add <= 0 {
+				return .Err(EncodingError.LimitExceeded("gb decode output limit exceeded"))
+			}
+			dst.Reserve(add)
+			continue
+		}
+		if st.status == GB_LIMIT {
+			return .Err(EncodingError.LimitExceeded("gb decode output limit exceeded"))
+		}
+		if st.status == GB_BAD_LEAD {
+			return .Err(EncodingError.InvalidSequence("gb: invalid lead byte 0x" + st.badVal.ToString()))
+		}
+		if st.status == GB_TRUNC_2 {
+			return .Err(EncodingError.TruncatedSequence("gb: truncated multi-byte sequence"))
+		}
+		if st.status == GB_TRUNC_4 {
+			return .Err(EncodingError.TruncatedSequence("gb18030: truncated four-byte sequence"))
+		}
+		if st.status == GB_BAD_B3 {
+			return .Err(EncodingError.InvalidSequence("gb18030: invalid third byte 0x" + st.badVal.ToString()))
+		}
+		if st.status == GB_BAD_B4 {
+			return .Err(EncodingError.InvalidSequence("gb18030: invalid fourth byte 0x" + st.badVal.ToString()))
+		}
+		if st.status == GB_BAD_4PTR {
+			return .Err(EncodingError.InvalidSequence("gb18030: four-byte pointer maps beyond U+10FFFF"))
+		}
+		if st.status == GB_BAD_TRAIL {
+			return .Err(EncodingError.InvalidSequence("gb: invalid trail byte 0x" + st.badVal.ToString()))
+		}
+		return .Err(EncodingError.InvalidSequence("gbk: unmapped two-byte sequence 0x" + st.badVal.ToString()))
+	}
+	.Ok(written)
+}
